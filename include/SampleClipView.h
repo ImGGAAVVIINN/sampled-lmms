@@ -205,6 +205,14 @@ private:
 	//! the drawing and never touches a frozen stretched buffer's mapping.
 	void refreshSourceSpaceMapping();
 
+	//! Toolbar OFF only: move a frozen spans-clip mapping (the ON -> OFF
+	//! toolbar freeze) to the clip's current audible window in the frozen
+	//! buffer's coordinates, measured at the frozen pixels-per-frame scale.
+	//! Revealed audio appears at its correct source-time position; extending
+	//! beyond the buffer's end leaves the extra clip width empty instead of
+	//! stretching the drawing to fill it.
+	void refreshSpansClipMapping();
+
 	//! Log the geometry paintEvent is actually drawing (buffer identity,
 	//! sample count, drawn rectangle, source window and the reason the
 	//! mapping is what it is).

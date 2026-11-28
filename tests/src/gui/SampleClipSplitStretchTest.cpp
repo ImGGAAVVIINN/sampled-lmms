@@ -168,8 +168,15 @@ void waitForStretched()
 /// same code path: SampleClip::computePlaybackPlan() -> SamplePlayHandle::play().
 auto renderClip(SampleClip* clip) -> std::vector<SampleFrame>
 {
+	// Playback starts at the clip's audible start (startPosition() +
+	// startTimeOffset()), exactly as SampleTrack::play() does: it passes
+	// outputFramesFor(_start) for the timeline position playback reaches the
+	// clip at, guarded by _start >= startPosition() + startTimeOffset(). For a
+	// left-trimmed clip (negative start-time offset) the audio begins playing
+	// BEFORE the clip's visual left edge, so rendering from the audible start
+	// -- output frame 0 -- is the production-faithful semantics.
 	const auto plan = clip->computePlaybackPlan(
-		clip->outputFramesFor(clip->startPosition()));
+		clip->outputFramesFor(clip->startPosition() + clip->startTimeOffset()));
 	SamplePlayHandle handle(clip, plan);
 
 	const auto fpp = Engine::audioEngine()->framesPerPeriod();

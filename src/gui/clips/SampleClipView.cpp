@@ -113,13 +113,6 @@ void SampleClipView::updateSample()
 			"frozen mapping still valid");
 	}
 
-	// The thumbnail caches peaks taken from one particular buffer, so it has
-	// to be rebuilt from exactly the buffer that `paintEvent` is about to
-	// draw -- the frozen buffer when the toolbar is OFF, the stretched buffer
-	// when the waveform is shown stretched, the original otherwise. Sharing
-	// `waveformBuffer()` keeps the two in step.
-	m_sampleThumbnail = SampleThumbnail{*waveformBuffer()};
-
 	// Keep the display mapping in step with legitimate edits only:
 	// - Toolbar ON: an explicit stretch commit (or any edit that changed the
 	//   clip's audible content) re-derives the spans-clip mapping, so the
@@ -137,35 +130,120 @@ void SampleClipView::updateSample()
 	{
 		captureDisplayMapping();
 	}
-	else if (m_displayMapping.buffer == &m_clip->m_sample
-		&& !m_displayMapping.spansClipCapture)
+	else
 	{
-		// Only source-space edits of the clip's own sample may move the
-		// frozen source window. Edits of a frozen stretched buffer's clip
-		// (e.g. a toolbar-off trim after a stretch) must leave the frozen
-		// mapping completely untouched. A spans-clip capture whose buffer
-		// pointer equals the clip's own sample (a non-Stretch pitch mode
-		// never builds a stretched buffer) is likewise frozen: re-deriving
-		// it from source-space geometry would collapse the stretched scale.
-		refreshSourceSpaceMapping();
+		// Toolbar OFF with a frozen mapping: reconcile it with the buffer the
+		// clip currently plays. The live buffer is resolved exactly the way
+		// playback resolves it (a valid stretched buffer in Stretch pitch
+		// mode, the source otherwise), so the display can never disagree with
+		// what is audible:
+		// - Same buffer: an ordinary edit of the frozen drawing. A spans-clip
+		//   capture follows the clip's audible window at the frozen
+		//   pixels-per-frame scale -- revealed audio becomes visible at its
+		//   correct source-time position, and extending the clip beyond the
+		//   buffer's end leaves the extra width empty instead of stretching
+		//   the drawing to fill it. A source-space mapping follows the clip's
+		//   retained source range at the natural scale.
+		// - The clip now plays its source again: the frozen stretched buffer
+		//   stopped matching (a trim changed the retained source range and a
+		//   trim deliberately never re-stretches, or the pitch mode moved
+		//   away from Stretch). Playback has fallen back to the source at
+		//   its natural speed, so the display must follow what actually
+		//   plays: re-derive the mapping as an ordinary source-space drawing
+		//   at the natural scale -- the same transformation the toolbar-OFF
+		//   drawing uses without a frozen mapping. Re-capturing a spans-clip
+		//   mapping here would instead draw the source at the stretch
+		//   ratio's speed across the clip, a transformation nothing plays;
+		//   keeping the stale stretched drawing would show waveform in
+		//   regions that now play silence.
+		// - A stretched buffer the frozen mapping does not draw: either a
+		//   stretch landed while frozen, or a previously discarded stretched
+		//   buffer became valid again (extending the clip back over the
+		//   source range it was built from resurrects it, because a trim
+		//   never re-stretches: while the retained range is narrowed the
+		//   clip plays the source, and once the range matches the original
+		//   stretch key again the original stretched buffer plays). Switch
+		//   the frozen mapping to that buffer at its playback-faithful
+		//   scale: a stretched buffer always plays one output frame per
+		//   output frame, so its frozen scale is 1 / outputFramesPerTick()
+		//   ticks per frame and its drawn window is exactly the range
+		//   playback reads. Capturing a spans-clip mapping from the clip's
+		//   length instead would stretch the time scale whenever the buffer
+		//   does not span the clip -- the resurrection case -- i.e. it
+		//   would slow the drawing down, which toolbar-off resizing must
+		//   never do.
+		const Sample* liveDrawn = &m_clip->m_sample;
+		if (m_clip->pitchMode() == SampleClip::PitchMode::Stretch)
+		{
+			if (const auto stretched = m_clip->stretchedSample())
+			{
+				liveDrawn = stretched.get();
+			}
+		}
+
+		if (m_displayMapping.buffer == liveDrawn)
+		{
+			if (m_displayMapping.spansClipCapture)
+			{
+				refreshSpansClipMapping();
+			}
+			else
+			{
+				// Only source-space edits of the clip's own sample may move
+				// the frozen source window. Re-deriving a spans-clip capture
+				// from source-space geometry would collapse the stretched
+				// scale; re-deriving a source-space mapping from spans-clip
+				// geometry would stretch it.
+				refreshSourceSpaceMapping();
+			}
+		}
+		else if (liveDrawn == &m_clip->m_sample)
+		{
+			m_displayMapping.buffer = &m_clip->m_sample;
+			m_displayMappingOwner.reset();
+			m_displayMapping.spansClipCapture = false;
+			if (m_clip->m_sample.sampleSize() <= 0)
+			{
+				m_displayMapping = DisplayMapping{};
+			}
+			else
+			{
+				refreshSourceSpaceMapping();
+			}
+		}
+		else
+		{
+			const auto stretchedOwner = m_clip->stretchedSample();
+			const auto mapping = m_clip->waveformMapping(*liveDrawn);
+			const auto windowFrames
+				= (static_cast<double>(mapping.sampleEnd)
+					- static_cast<double>(mapping.sampleStart))
+				* liveDrawn->sampleSize();
+			m_displayMapping.buffer = liveDrawn;
+			m_displayMappingOwner = stretchedOwner;
+			m_displayMapping.spansClipCapture = true;
+			m_displayMapping.sampleStart = mapping.sampleStart;
+			m_displayMapping.sampleEnd = mapping.sampleEnd;
+			m_displayMapping.widthInTicks
+				= windowFrames / m_clip->outputFramesPerTick();
+			// refreshSpansClipMapping() re-derives the same window at the
+			// scale captured above and applies the playback-faithful anchor
+			// (max(offset, 0) ticks from the clip's left edge).
+			refreshSpansClipMapping();
+		}
 	}
-	else if (m_displayMapping.valid && m_displayMapping.buffer)
-	{
-		// Observational instrumentation: a toolbar-OFF sampleChanged arrived
-		// for a frozen mapping that must not be re-derived (a frozen
-		// stretched buffer, or a spans-clip capture of the source at the
-		// stretched scale). Record the untouched frozen mapping (with its
-		// pixels-per-source-frame ratio) so the log can prove the drawing
-		// did not move.
-		const auto size = static_cast<double>(m_displayMapping.buffer->sampleSize());
-		const auto frames = (m_displayMapping.sampleEnd - m_displayMapping.sampleStart) * size;
-		StretchDebug::instance().logTrimFromStartView(makeClipId(m_clip),
-			"toolbar-off edit of frozen mapping (mapping untouched)",
-			reinterpret_cast<uintptr_t>(m_displayMapping.buffer),
-			static_cast<int>(size), m_displayMapping.sampleStart,
-			m_displayMapping.sampleEnd, m_displayMapping.widthInTicks,
-			m_displayMapping.xInTicks, frames > 0.0 ? m_displayMapping.widthInTicks / frames : 0.0);
-	}
+
+	// The thumbnail caches peaks taken from one particular buffer, so it has
+	// to be rebuilt from exactly the buffer that `paintEvent` is about to
+	// draw -- the frozen buffer when the toolbar is OFF, the stretched buffer
+	// when the waveform is shown stretched, the original otherwise. It is
+	// rebuilt here, after the mapping above has settled, so the thumbnail and
+	// the plan can never disagree about the buffer: a mapping that switched
+	// buffers inside the branch chain (e.g. a stale stretched buffer replaced
+	// by the source) would otherwise leave a thumbnail full of peaks from the
+	// buffer that no longer plays. Sharing `waveformBuffer()` keeps the two
+	// in step.
+	m_sampleThumbnail = SampleThumbnail{*waveformBuffer()};
 
 	// set tooltip to filename so that user can see what sample this
 	// sample-clip contains
@@ -606,6 +684,81 @@ void SampleClipView::refreshSourceSpaceMapping()
 		before.widthInTicks, before.xInTicks, beforeRatio);
 }
 
+
+
+void SampleClipView::refreshSpansClipMapping()
+{
+	// Toolbar OFF: a trim moved the clip's boundary. The frozen spans-clip
+	// mapping follows the edit at the FROZEN scale: the drawn window is
+	// the clip's current audible range in the frozen buffer's coordinates
+	// (the same mapping playback uses -- for the stretched buffer, frame
+	// index = output frame; for the source buffer, sourceFrameAtOutputFrame),
+	// and the drawn width is that window measured in the frozen
+	// pixels-per-frame scale. This is what makes revealing and
+	// over-extending behave correctly and differently:
+	// - Revealing (the window grows over source frames the drawing no
+	//   longer showed): the width grows proportionally, so the recovered
+	//   audio appears at its correct source-time position and the existing
+	//   content keeps its exact time relationship.
+	// - Over-extending into empty space (the window clamps at the buffer's
+	//   end): the width stops growing with the clip, so the extra clip
+	//   width stays empty instead of the drawing being stretched or slowed
+	//   down to fill it. Revealing more source audio is never the same
+	//   transformation as stretching existing content.
+	const auto buffer = m_displayMapping.buffer;
+	if (!buffer || buffer->sampleSize() <= 0) { return; }
+
+	const auto before = m_displayMapping;
+	const auto size = static_cast<double>(buffer->sampleSize());
+	const auto beforeFrames = (before.sampleEnd - before.sampleStart) * size;
+	const auto frozenScale = beforeFrames > 0.0
+		? before.widthInTicks / beforeFrames : 0.0;
+	if (frozenScale <= 0.0)
+	{
+		// A degenerate capture carries no usable scale; re-derive the
+		// spans-clip mapping from the clip's live state instead.
+		captureDisplayMapping(true);
+		return;
+	}
+
+	const auto mapping = m_clip->waveformMapping(*buffer);
+	const auto windowFrames
+		= (static_cast<double>(mapping.sampleEnd) - static_cast<double>(mapping.sampleStart)) * size;
+	if (windowFrames <= 0.0) { return; }
+
+	m_displayMapping.sampleStart = mapping.sampleStart;
+	m_displayMapping.sampleEnd = mapping.sampleEnd;
+	m_displayMapping.widthInTicks = windowFrames * frozenScale;
+	// Playback-faithful anchor. Output frame f plays at absolute timeline
+	// tick startPosition + startTimeOffset + f / oft, and the window's first
+	// frame is max(0, -offset) * oft (the audible start for a positive
+	// offset, the clip's left edge otherwise). That frame therefore plays at
+	// startPosition + max(offset, 0), so the drawing must start
+	// max(offset, 0) ticks from the clip's left edge: a positive offset has
+	// leading silence before the audio, a negative offset starts the audio at
+	// the edge (the audio before the edge plays outside the clip's visual
+	// span and is not drawn). With this anchor the drawn content keeps its
+	// exact absolute timeline position under any trim, because a left trim
+	// keeps length - offset (and therefore the window end) invariant while
+	// the window start tracks the edge's output frame.
+	m_displayMapping.xInTicks
+		= std::max(0.0, static_cast<double>(m_clip->startTimeOffset()));
+	// The anchor already encodes the current offset, so the offset-delta
+	// compensation in frozenPlan() must contribute zero from now on: record
+	// the offset the mapping now corresponds to.
+	m_displayMapping.startTimeOffsetAtCapture = m_clip->startTimeOffset();
+
+	const auto afterRatio = m_displayMapping.widthInTicks / windowFrames;
+	StretchDebug::instance().logTrimFromStartView(makeClipId(m_clip),
+		"spans-clip edit applied", reinterpret_cast<uintptr_t>(buffer),
+		static_cast<int>(size), m_displayMapping.sampleStart,
+		m_displayMapping.sampleEnd, m_displayMapping.widthInTicks,
+		m_displayMapping.xInTicks, afterRatio);
+	StretchDebug::instance().logTrimFromStartView(makeClipId(m_clip),
+		"previous frozen mapping", reinterpret_cast<uintptr_t>(buffer),
+		static_cast<int>(size), before.sampleStart, before.sampleEnd,
+		before.widthInTicks, before.xInTicks, frozenScale);
+}
 
 
 void SampleClipView::logRenderedWaveform(const WaveformPlan& plan, const char* reason)
