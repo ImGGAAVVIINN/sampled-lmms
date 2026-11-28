@@ -749,16 +749,23 @@ private slots:
 
 	/**
 	 * @brief Regression: with toolbar Stretch OFF, resizing either clip edge
-	 * after a stretch must not move, scale or resample the frozen waveform
-	 * (Pitch mode Stretch: the freeze captured the stretched buffer).
+	 * after a stretch must never change the playback speed or the source-time
+	 * alignment of the audio the waveform represents.
 	 *
-	 * The four edge operations may only change the clip's visible boundaries:
-	 * a left trim into the waveform must clip it at the new boundary without
-	 * shifting the rest backwards, a left extension must create blank space
-	 * before the waveform, and right-edge trims must neither move nor
-	 * rescale the drawing. The waveform's left edge must always sit at the
-	 * audio's absolute timeline anchor (startPosition + startTimeOffset),
-	 * i.e. at startTimeOffset * pxPerTick in widget-local coordinates.
+	 * The frozen mapping always follows the buffer playback actually reads,
+	 * at the scale playback reads it, anchored at playback's timeline anchor:
+	 * - While the stretched buffer matches the clip's parameters, its frame
+	 *   index is the output-frame coordinate, so a left trim reveals exactly
+	 *   the audio that plays at the newly exposed timeline positions (the
+	 *   drawn window grows at the frozen scale), a left extension creates
+	 *   blank space before the audio, and the waveform's left edge stays at
+	 *   max(offset, 0) ticks from the clip's left edge.
+	 * - A right trim that narrows the retained source range invalidates the
+	 *   stretched buffer; playback falls back to the source at its natural
+	 *   speed, so the drawing must follow that path (source-space drawing at
+	 *   the natural scale) instead of keeping a transformation nothing
+	 *   plays. Extending the range back resurrects the buffer and the
+	 *   drawing follows it again -- without any re-stretch.
 	 */
 	void toolbarOffEdgeTrimsKeepStretchedWaveformFrozen()
 	{
@@ -771,6 +778,8 @@ private slots:
 		// Room to extend the left edge outward without negative positions.
 		clip->movePosition(natural);
 		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+		QVERIFY2(clip->pitchMode() == SampleClip::PitchMode::Stretch,
+			"the clip must actually be in Stretch pitch mode");
 
 		auto* editor = getGUI()->songEditor()->m_editor;
 		QVERIFY2(editor != nullptr, "SongEditor must exist in the test GUI");
@@ -790,62 +799,92 @@ private slots:
 			"the frozen mapping must draw the stretched buffer");
 		// The frozen drawing spans the stretched clip edge to edge, so the
 		// pixels-per-tick scale can be derived from it.
-		const double pxPerTick = plan0.width / static_cast<double>(clip->length());
+		const double pxPerTick = plan0.width / (2.0 * static_cast<double>(natural));
 		QVERIFY2(pxPerTick > 0.0, "frozen width must be positive");
 		QVERIFY2(std::abs(plan0.x + view->m_paintPixmapXPosition) < 1.0f,
 			"the frozen waveform must start at the clip's left edge");
+		// The stretched buffer's frame index is the output-frame coordinate,
+		// so the frozen scale is 1 / oft ticks per frame and the whole buffer
+		// is drawn: width = stretchedSize / oft = 2 * natural ticks.
+		QVERIFY2(std::abs(plan0.width - 2.0 * static_cast<double>(natural) * pxPerTick) < 1.0f,
+			"the frozen width must be the stretched duration at playback speed");
 
-		const auto checkUnchanged = [&](const SampleClipView::WaveformPlan& plan,
-			const char* label)
+		// The drawing must use exactly the buffer playback reads, draw
+		// exactly the clip's audible window in it (the same mapping playback
+		// uses), at the audible duration's playback speed, anchored at the
+		// audio's absolute timeline position.
+		const auto checkPlan = [&](const SampleClipView::WaveformPlan& plan,
+			const Sample& drawn, double expectedWidthTicks,
+			double expectedAnchorTicks, const char* label)
 		{
-			QVERIFY2(plan.buffer == stretched.get(),
-				qPrintable(QStringLiteral("%1: buffer must stay the stretched buffer").arg(label)));
-			QVERIFY2(std::abs(plan.width - plan0.width) < 1.0f,
-				qPrintable(QStringLiteral("%1: frozen width must not change (%2 -> %3)")
-					.arg(label).arg(plan0.width).arg(plan.width)));
-			QCOMPARE(plan.sampleStart, plan0.sampleStart);
-			QCOMPARE(plan.sampleEnd, plan0.sampleEnd);
-		};
-		const auto checkAnchor = [&](const SampleClipView::WaveformPlan& plan,
-			const char* label)
-		{
-			const double expected = static_cast<double>(clip->startTimeOffset()) * pxPerTick;
+			QVERIFY2(plan.buffer == &drawn,
+				qPrintable(QStringLiteral("%1: the drawing must use the buffer playback reads")
+					.arg(label)));
+			const auto mapping = clip->waveformMapping(drawn);
+			QVERIFY2(std::abs(plan.sampleStart - mapping.sampleStart) < 0.001f,
+				qPrintable(QStringLiteral("%1: drawn window start must match the audible window")
+					.arg(label)));
+			QVERIFY2(std::abs(plan.sampleEnd - mapping.sampleEnd) < 0.001f,
+				qPrintable(QStringLiteral("%1: drawn window end must match the audible window")
+					.arg(label)));
+			QVERIFY2(std::abs(plan.width - expectedWidthTicks * pxPerTick) < 1.0f,
+				qPrintable(QStringLiteral("%1: width must be the audible duration at playback "
+					"speed (expected %2 px, got %3 px)")
+					.arg(label).arg(expectedWidthTicks * pxPerTick).arg(plan.width)));
 			const double actual = static_cast<double>(plan.x) + view->m_paintPixmapXPosition;
-			QVERIFY2(std::abs(actual - expected) < 1.0,
-				qPrintable(QStringLiteral("%1: waveform left edge moved with the clip edge "
-					"instead of staying at its absolute timeline position "
-					"(expected %2 px, got %3 px)").arg(label).arg(expected).arg(actual)));
+			QVERIFY2(std::abs(actual - expectedAnchorTicks * pxPerTick) < 1.0,
+				qPrintable(QStringLiteral("%1: waveform left edge moved relative to the audio "
+					"(expected %2 px, got %3 px)")
+					.arg(label).arg(expectedAnchorTicks * pxPerTick).arg(actual)));
 		};
 
 		const auto inward = TimePos(natural / 4);
 		const auto outward = TimePos(natural / 2);
 
-		// 1. Left edge inward: clip into the waveform; the remaining waveform
-		// must not shift backwards with the clip's start.
+		// 1. Left edge inward: the new edge plays stretched frame 1/8, so the
+		// drawn window must start there and the waveform must not move.
 		clip->trimFromStart(clip->startPosition() + inward);
 		auto plan = view->waveformPlan();
-		checkUnchanged(plan, "left edge inward");
-		checkAnchor(plan, "left edge inward");
+		checkPlan(plan, *stretched, 1.75 * static_cast<double>(natural), 0.0,
+			"left edge inward");
+		QVERIFY2(std::abs(plan.sampleStart - 0.125f) < 0.001f,
+			"left edge inward: the window must start at the frame that plays at the new edge");
 
-		// 2. Left edge outward: extend before the waveform; blank space must
-		// appear before the drawing instead of the waveform moving or scaling.
+		// 2. Left edge outward: blank space before the audio. The offset
+		// becomes positive (leading silence), so the waveform's left edge
+		// sits offset ticks from the clip's left edge while the audio keeps
+		// its absolute timeline position.
 		clip->trimFromStart(clip->startPosition() - outward);
 		plan = view->waveformPlan();
-		checkUnchanged(plan, "left edge outward");
-		checkAnchor(plan, "left edge outward");
+		checkPlan(plan, *stretched, 2.0 * static_cast<double>(natural),
+			static_cast<double>(natural) / 4.0, "left edge outward");
+		QVERIFY2(std::abs(plan.sampleStart - 0.0f) < 0.001f,
+			"left edge outward: the whole buffer plays again");
 
-		// 3. Right edge inward: cut off the tail; nothing else may move.
+		// 3. Right edge inward: the retained source range narrows, which
+		// invalidates the stretched buffer. Playback falls back to the source
+		// at its natural speed, so the drawing must switch to the source at
+		// the natural scale (7/8 of it is retained) instead of keeping a
+		// transformation nothing plays.
 		clip->trimToLength(clip->length() - inward);
+		QVERIFY2(clip->stretchedSample() == nullptr,
+			"right edge inward: the narrowed source range must invalidate the stretched buffer");
 		plan = view->waveformPlan();
-		checkUnchanged(plan, "right edge inward");
-		checkAnchor(plan, "right edge inward");
+		checkPlan(plan, clip->sample(), 0.875 * static_cast<double>(natural),
+			static_cast<double>(natural) / 4.0, "right edge inward");
+		QVERIFY2(std::abs(plan.sampleEnd - 0.875f) < 0.001f,
+			"right edge inward: only the retained source range may be drawn");
 
-		// 4. Right edge outward: extend past the waveform; the drawing must
-		// neither stretch nor move.
+		// 4. Right edge outward: the retained range covers the original
+		// stretch's source range again, so the original stretched buffer
+		// plays again and the drawing must follow it -- without any
+		// re-stretch and without moving the audio.
 		clip->trimToLength(clip->length() + inward);
+		QVERIFY2(clip->stretchedSample() == stretched,
+			"right edge outward: the original stretched buffer must play again");
 		plan = view->waveformPlan();
-		checkUnchanged(plan, "right edge outward");
-		checkAnchor(plan, "right edge outward");
+		checkPlan(plan, *stretched, 2.0 * static_cast<double>(natural),
+			static_cast<double>(natural) / 4.0, "right edge outward");
 
 		view->close();
 		delete view;
@@ -854,12 +893,15 @@ private slots:
 	/**
 	 * @brief Regression: same edge-trim sequence with Pitch mode Resample.
 	 *
-	 * A non-Stretch pitch mode never builds a stretched buffer, so the
-	 * ON -> OFF freeze captures the clip's own sample drawn at the stretched
-	 * scale (spans-clip). That frozen mapping must never be re-derived from
-	 * the clip's source-space geometry: doing so collapses the width from
-	 * the stretched clip length back to the sample's natural length and
-	 * rewrites the drawn source window -- exactly the reported bug.
+	 * In Resample mode playback consumes the source at the ratio's speed
+	 * across the clip's audible range, so the frozen mapping draws the source
+	 * at exactly that ratio speed: a left trim reveals the source frames that
+	 * play at the newly exposed timeline positions, a right trim narrows the
+	 * drawn window, and the waveform's left edge stays at the audio's
+	 * absolute timeline anchor. No stretched buffer exists, so nothing may
+	 * re-derive the drawing from the clip's length: the width always follows
+	 * the audible window at the frozen ratio speed, and regions beyond the
+	 * source's end stay empty.
 	 */
 	void toolbarOffEdgeTrimsKeepResampledWaveformFrozen()
 	{
@@ -878,65 +920,89 @@ private slots:
 
 		clip->stretchToLength(TimePos(natural * 2));
 		waitForStretched();
+		// Resample mode never builds a stretched buffer: the source is
+		// resampled at the ratio's speed instead.
+		QVERIFY2(clip->stretchedSample() == nullptr,
+			"Resample mode must not build a stretched buffer");
 
-		// Toggle the toolbar OFF: the source, drawn at the stretched scale,
-		// freezes.
+		// Toggle the toolbar OFF: the source, drawn at the ratio speed
+		// playback consumes it with, freezes.
 		editor->setEditMode(SongEditor::EditMode::Draw);
 
 		const auto plan0 = view->waveformPlan();
 		QVERIFY2(plan0.buffer == &clip->sample(),
 			"with Pitch mode Resample the frozen mapping must draw the clip's own sample");
-		const double pxPerTick = plan0.width / static_cast<double>(clip->length());
+		const double pxPerTick = plan0.width / (2.0 * static_cast<double>(natural));
 		QVERIFY2(pxPerTick > 0.0, "frozen width must be positive");
 		QVERIFY2(std::abs(plan0.x + view->m_paintPixmapXPosition) < 1.0f,
 			"the frozen waveform must start at the clip's left edge");
+		// The whole source is audible across the stretched clip at the
+		// ratio's speed: width = sourceRange * ratio / spt = 2 * natural.
+		QVERIFY2(std::abs(plan0.width - 2.0 * static_cast<double>(natural) * pxPerTick) < 1.0f,
+			"the frozen width must be the audible duration at the ratio speed playback uses");
 
-		const auto checkUnchanged = [&](const SampleClipView::WaveformPlan& plan,
-			const char* label)
+		const auto checkPlan = [&](const SampleClipView::WaveformPlan& plan,
+			const Sample& drawn, double expectedWidthTicks,
+			double expectedAnchorTicks, const char* label)
 		{
-			QVERIFY2(plan.buffer == &clip->sample(),
-				qPrintable(QStringLiteral("%1: buffer must stay the clip's own sample").arg(label)));
-			// The key assertion: the frozen stretched scale must survive the
-			// trim instead of collapsing to the sample's natural width.
-			QVERIFY2(std::abs(plan.width - plan0.width) < 1.0f,
-				qPrintable(QStringLiteral("%1: frozen width must not change (%2 -> %3)")
-					.arg(label).arg(plan0.width).arg(plan.width)));
-			QCOMPARE(plan.sampleStart, plan0.sampleStart);
-			QCOMPARE(plan.sampleEnd, plan0.sampleEnd);
-		};
-		const auto checkAnchor = [&](const SampleClipView::WaveformPlan& plan,
-			const char* label)
-		{
-			const double expected = static_cast<double>(clip->startTimeOffset()) * pxPerTick;
+			QVERIFY2(plan.buffer == &drawn,
+				qPrintable(QStringLiteral("%1: the drawing must use the buffer playback reads")
+					.arg(label)));
+			const auto mapping = clip->waveformMapping(drawn);
+			QVERIFY2(std::abs(plan.sampleStart - mapping.sampleStart) < 0.001f,
+				qPrintable(QStringLiteral("%1: drawn window start must match the audible window")
+					.arg(label)));
+			QVERIFY2(std::abs(plan.sampleEnd - mapping.sampleEnd) < 0.001f,
+				qPrintable(QStringLiteral("%1: drawn window end must match the audible window")
+					.arg(label)));
+			QVERIFY2(std::abs(plan.width - expectedWidthTicks * pxPerTick) < 1.0f,
+				qPrintable(QStringLiteral("%1: width must be the audible duration at the ratio "
+					"speed playback uses (expected %2 px, got %3 px)")
+					.arg(label).arg(expectedWidthTicks * pxPerTick).arg(plan.width)));
 			const double actual = static_cast<double>(plan.x) + view->m_paintPixmapXPosition;
-			QVERIFY2(std::abs(actual - expected) < 1.0,
-				qPrintable(QStringLiteral("%1: waveform left edge moved with the clip edge "
-					"instead of staying at its absolute timeline position "
-					"(expected %2 px, got %3 px)").arg(label).arg(expected).arg(actual)));
+			QVERIFY2(std::abs(actual - expectedAnchorTicks * pxPerTick) < 1.0,
+				qPrintable(QStringLiteral("%1: waveform left edge moved relative to the audio "
+					"(expected %2 px, got %3 px)")
+					.arg(label).arg(expectedAnchorTicks * pxPerTick).arg(actual)));
 		};
 
 		const auto inward = TimePos(natural / 4);
 		const auto outward = TimePos(natural / 2);
 
+		// 1. Left edge inward: the new edge plays source frame 1/8, so the
+		// drawn window must start there and the waveform must not move.
 		clip->trimFromStart(clip->startPosition() + inward);
 		auto plan = view->waveformPlan();
-		checkUnchanged(plan, "left edge inward");
-		checkAnchor(plan, "left edge inward");
+		checkPlan(plan, clip->sample(), 1.75 * static_cast<double>(natural), 0.0,
+			"left edge inward");
+		QVERIFY2(std::abs(plan.sampleStart - 0.125f) < 0.001f,
+			"left edge inward: the window must start at the frame that plays at the new edge");
 
+		// 2. Left edge outward: blank space before the audio; the waveform's
+		// left edge sits offset ticks from the clip's left edge.
 		clip->trimFromStart(clip->startPosition() - outward);
 		plan = view->waveformPlan();
-		checkUnchanged(plan, "left edge outward");
-		checkAnchor(plan, "left edge outward");
+		checkPlan(plan, clip->sample(), 2.0 * static_cast<double>(natural),
+			static_cast<double>(natural) / 4.0, "left edge outward");
+		QVERIFY2(std::abs(plan.sampleStart - 0.0f) < 0.001f,
+			"left edge outward: the whole source plays again");
 
+		// 3. Right edge inward: the retained source range narrows to 7/8, so
+		// the drawn window narrows at the frozen ratio speed -- the drawing
+		// is never re-derived from the clip's length.
 		clip->trimToLength(clip->length() - inward);
 		plan = view->waveformPlan();
-		checkUnchanged(plan, "right edge inward");
-		checkAnchor(plan, "right edge inward");
+		checkPlan(plan, clip->sample(), 1.75 * static_cast<double>(natural),
+			static_cast<double>(natural) / 4.0, "right edge inward");
+		QVERIFY2(std::abs(plan.sampleEnd - 0.875f) < 0.001f,
+			"right edge inward: only the retained source range may be drawn");
 
+		// 4. Right edge outward: the retained range covers the source again,
+		// so the drawn window grows back at the frozen ratio speed.
 		clip->trimToLength(clip->length() + inward);
 		plan = view->waveformPlan();
-		checkUnchanged(plan, "right edge outward");
-		checkAnchor(plan, "right edge outward");
+		checkPlan(plan, clip->sample(), 2.0 * static_cast<double>(natural),
+			static_cast<double>(natural) / 4.0, "right edge outward");
 
 		view->close();
 		delete view;

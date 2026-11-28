@@ -344,21 +344,54 @@ auto SampleClip::waveformMapping(const Sample& sampleToDraw) const -> WaveformMa
 	// When drawing the stretched buffer itself, its frame index *is* the
 	// output-frame coordinate by construction, so the mapping is a plain
 	// fraction of its size. When drawing the original source, convert output
-	// frames to source frames using the same mapping playback uses -- which
-	// applies the ratio in Resample mode (the source is consumed at ratio
-	// speed) and in Stretch mode without a buffer yet (the temporary resample
-	// fallback fills the clip's duration).
+	// frames to source frames using the same mapping playback uses
+	// (computePlaybackPlan):
+	// - Resample mode: the source is consumed at ratio speed, so the
+	//   conversion applies the ratio (sourceFrameAtOutputFrame).
+	// - Stretch mode without a valid stretched buffer (the degraded
+	//   fallback): playback plays the source at its NATURAL speed
+	//   (naturalScale = outputFramesPerSourceFrame() / ratio, resampleRatio
+	//   1.0) rather than filling the clip's duration. The waveform must
+	//   represent exactly that path -- mapping the source at ratio speed
+	//   here would draw a transformation nothing plays, and every re-anchor
+	//   of the drawing (e.g. a left-edge trim) would then move the waveform
+	//   away from the audio.
 	const auto isStretchedBuffer = (m_pitchMode == PitchMode::Stretch
 		&& hasStretchedSample()
 		&& &sampleToDraw == stretchedSample().get());
 
-	const auto toSourceFrame = [this, isStretchedBuffer](double outputFrame)
+	// Both source-buffer conversions below are clamped to the retained
+	// source range exactly as computePlaybackPlan clamps them: playback
+	// never reads outside [sourceStartFrame(), sourceEndFrame()], so the
+	// waveform must never draw outside it either (a right trim narrows the
+	// drawn window instead of showing audio past the retained range, and an
+	// over-extended clip leaves the extra width empty).
+	const auto srcStart = static_cast<double>(sourceStartFrame());
+	const auto srcEnd = static_cast<double>(std::max(sourceStartFrame(), sourceEndFrame()));
+
+	const auto toSourceFrame = [this, isStretchedBuffer, srcStart, srcEnd](double outputFrame)
 	{
 		if (isStretchedBuffer)
 		{
 			return outputFrame; // stretched buffer frame index = output frame
 		}
-		return sourceFrameAtOutputFrame(outputFrame);
+		auto sourceFrame = 0.0;
+		if (m_pitchMode == PitchMode::Stretch)
+		{
+			// Degraded Stretch playback: natural speed. Divide the ratio
+			// out of outputFramesPerSourceFrame() exactly as
+			// computePlaybackPlan does with naturalScale.
+			const auto ratio = m_stretchRatio > 0.0 ? m_stretchRatio : 1.0;
+			const auto naturalScale = outputFramesPerSourceFrame() / ratio;
+			sourceFrame = naturalScale > 0.0
+				? static_cast<double>(sourceStartFrame()) + outputFrame / naturalScale
+				: static_cast<double>(sourceStartFrame());
+		}
+		else
+		{
+			sourceFrame = sourceFrameAtOutputFrame(outputFrame);
+		}
+		return std::clamp(sourceFrame, srcStart, srcEnd);
 	};
 
 	const auto sampleStart = static_cast<float>(std::clamp(toSourceFrame(startOutput) / size, 0.0, 1.0));

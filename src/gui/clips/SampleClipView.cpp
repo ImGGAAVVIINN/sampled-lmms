@@ -147,15 +147,10 @@ void SampleClipView::updateSample()
 		// - The clip now plays its source again: the frozen stretched buffer
 		//   stopped matching (a trim changed the retained source range and a
 		//   trim deliberately never re-stretches, or the pitch mode moved
-		//   away from Stretch). Playback has fallen back to the source at
-		//   its natural speed, so the display must follow what actually
-		//   plays: re-derive the mapping as an ordinary source-space drawing
-		//   at the natural scale -- the same transformation the toolbar-OFF
-		//   drawing uses without a frozen mapping. Re-capturing a spans-clip
-		//   mapping here would instead draw the source at the stretch
-		//   ratio's speed across the clip, a transformation nothing plays;
-		//   keeping the stale stretched drawing would show waveform in
-		//   regions that now play silence.
+		//   away from Stretch). Which transformation the drawing must follow
+		//   depends on WHY the clip plays its source -- the same decision
+		//   playback makes, so the display can never disagree with what is
+		//   audible. See the switch-to-source branch below.
 		// - A stretched buffer the frozen mapping does not draw: either a
 		//   stretch landed while frozen, or a previously discarded stretched
 		//   buffer became valid again (extending the clip back over the
@@ -199,15 +194,64 @@ void SampleClipView::updateSample()
 		}
 		else if (liveDrawn == &m_clip->m_sample)
 		{
+			// The clip now plays its source again. The transformation the
+			// drawing must follow is the one playback actually uses, which
+			// depends on the pitch mode:
+			//
+			// - Stretch mode (degraded fallback: the frozen stretched buffer
+			//   stopped matching -- a trim changed the retained source range
+			//   and a trim deliberately never re-stretches): playback plays
+			//   the source at its natural speed, so the display re-derives an
+			//   ordinary source-space drawing at the natural scale -- the same
+			//   transformation the toolbar-OFF drawing uses without a frozen
+			//   mapping. Re-capturing a spans-clip mapping here would instead
+			//   draw the source at the stretch ratio's speed across the clip,
+			//   a transformation nothing plays; keeping the stale stretched
+			//   drawing would show waveform in regions that now play silence.
+			//
+			// - Resample mode (the pitch mode moved away from Stretch):
+			//   playback consumes the source at the ratio's speed across the
+			//   clip's audible range, so the display switches to a spans-clip
+			//   mapping at exactly that ratio speed -- the same transformation
+			//   the toolbar-ON drawing uses. The width is derived from the
+			//   audible window in the source, never from the clip's length, so
+			//   regions beyond the source's end stay empty instead of the
+			//   drawing being stretched or slowed down to fill them. This is
+			//   what keeps a pitch-mode toggle from stretching the waveform
+			//   across empty clip regions while the toolbar is OFF.
 			m_displayMapping.buffer = &m_clip->m_sample;
 			m_displayMappingOwner.reset();
-			m_displayMapping.spansClipCapture = false;
 			if (m_clip->m_sample.sampleSize() <= 0)
 			{
 				m_displayMapping = DisplayMapping{};
 			}
+			else if (m_clip->pitchMode() == SampleClip::PitchMode::Resample)
+			{
+				m_displayMapping.spansClipCapture = true;
+				const auto mapping = m_clip->waveformMapping(m_clip->m_sample);
+				const auto windowFrames
+					= (static_cast<double>(mapping.sampleEnd)
+						- static_cast<double>(mapping.sampleStart))
+					* m_clip->m_sample.sampleSize();
+				m_displayMapping.sampleStart = mapping.sampleStart;
+				m_displayMapping.sampleEnd = mapping.sampleEnd;
+				m_displayMapping.widthInTicks = windowFrames
+					* m_clip->outputFramesPerSourceFrame()
+					/ m_clip->outputFramesPerTick();
+				// Set the playback-faithful anchor here as well so a
+				// degenerate window (refreshSpansClipMapping early-returns
+				// before anchoring) cannot leave a stale one behind.
+				m_displayMapping.xInTicks = std::max(0.0,
+					static_cast<double>(m_clip->startTimeOffset()));
+				m_displayMapping.startTimeOffsetAtCapture = m_clip->startTimeOffset();
+				// refreshSpansClipMapping() re-derives the same window at the
+				// ratio-speed scale captured above, re-applies the anchor and
+				// logs the transition.
+				refreshSpansClipMapping();
+			}
 			else
 			{
+				m_displayMapping.spansClipCapture = false;
 				refreshSourceSpaceMapping();
 			}
 		}
