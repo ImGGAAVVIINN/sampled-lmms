@@ -65,7 +65,11 @@ public slots:
 	//!   timeline ticks). No thumbnail rebuild, no re-derivation from the
 	//!   clip's live state, no audio processing.
 	//! - OFF -> ON: the frozen mapping is discarded and the waveform is
-	//!   recomputed to span the clip, which is what the toolbar promises.
+	//!   recomputed from the clip's live state. Like every other drawing,
+	//!   the ON state must agree with what playback actually produces: the
+	//!   audible window at the speed playback consumes it, never an
+	//!   edge-to-edge stretch of the audio across clip regions that play
+	//!   silence.
 	void onEditModeChanged();
 
 public:
@@ -74,7 +78,9 @@ public:
 	//! Two independent controls feed into this:
 	//!   * the toolbar's Stretch edit-mode toggle decides the *geometry* --
 	//!     with it off the waveform keeps its natural (un-stretched) width,
-	//!     with it on the waveform spans the clip's full resized width;
+	//!     with it on the waveform is drawn at the scale of the audio
+	//!     playback actually produces; the clip's width alone never
+	//!     rescales it, and clip regions past the audio's end stay empty;
 	//!   * the clip's pitch mode decides *which buffer* is played, and
 	//!     therefore which buffer is honest to display when the waveform is
 	//!     shown stretched.
@@ -99,12 +105,32 @@ public:
 	 * must never rescale the waveform" -- can be checked against the real
 	 * drawing geometry instead of against a screenshot proxy.
 	 *
+	 * Both branches depict playback, never the clip's length: the OFF branch
+	 * draws the retained source range at its natural scale, the ON branch
+	 * draws the audible window of the played buffer at the speed playback
+	 * consumes it, anchored where that window starts playing. Clip regions
+	 * where computePlaybackPlan() produces silence stay empty in both.
+	 *
 	 * @param pxPerTick horizontal zoom, pixels per timeline tick.
 	 * @param stretchMode the toolbar's Stretch edit-mode toggle.
 	 * @param xOffset horizontal scroll offset subtracted from the drawing position.
 	 */
 	static WaveformPlan waveformGeometry(const SampleClip& clip, const Sample& buffer,
 		double pxPerTick, bool stretchMode, double xOffset);
+
+	//! @brief Timeline ticks one drawn frame of @a buffer occupies while it
+	//! is played, exactly as computePlaybackPlan() consumes it:
+	//! - a valid stretched buffer plays one output frame per output frame:
+	//!   1 / outputFramesPerTick();
+	//! - Resample consumes the source at the ratio's speed:
+	//!   outputFramesPerSourceFrame() / outputFramesPerTick();
+	//! - degraded Stretch (no valid stretched buffer yet) plays the source at
+	//!   its natural speed: naturalScale / outputFramesPerTick(), with
+	//!   naturalScale = outputFramesPerSourceFrame() / stretchRatio().
+	//! Every playback-faithful waveform width derives from the audible window
+	//! multiplied by this scale, so the drawing and the audio can never
+	//! disagree about how long the audio is.
+	static double playbackTicksPerDrawnFrame(const SampleClip& clip, const Sample& buffer);
 
 	//! @brief The display mapping the waveform is currently drawn with.
 	//!
@@ -118,7 +144,13 @@ public:
 	//! - Written only by an explicit stretch commit (sampleChanged while the
 	//!   toolbar is ON), by source-space edits while the toolbar is OFF, and
 	//!   by the OFF -> ON toolbar transition.
-	//! - The ON -> OFF toolbar transition freezes it byte-for-byte.
+	//! - The ON -> OFF toolbar transition freezes it from the pre-toggle
+	//!   state, playback-faithfully: the buffer playback reads, the audible
+	//!   window at the speed playback consumes it, anchored at the audio's
+	//!   absolute timeline position -- the exact geometry the ON state was
+	//!   rendering, so a toggle never changes the speed, position or scale
+	//!   of existing content, and clip regions past the audio's end stay
+	//!   empty in both toolbar states.
 	//! - Rendering only reads it.
 	struct DisplayMapping
 	{
@@ -141,12 +173,21 @@ public:
 		//! sliding with the clip's edge.
 		double startTimeOffsetAtCapture = 0.0;
 		//! True when this mapping was captured from the pre-toggle spans-clip
-		//! state (the ON -> OFF toolbar freeze). Such a mapping must never be
-		//! re-derived from the clip's source-space geometry, even when its
-		//! buffer pointer compares equal to the clip's own sample (a
+		//! state (the ON -> OFF toolbar freeze) or re-derived as a spans-clip
+		//! mapping by updateSample's reconcile branches. Such a mapping must
+		//! never be re-derived from the clip's source-space geometry, even when
+		//! its buffer pointer compares equal to the clip's own sample (a
 		//! non-Stretch pitch mode never builds a stretched buffer, so the
-		//! spans-clip capture draws the source at the stretched scale).
+		//! spans-clip capture draws the source at the ratio or natural scale,
+		//! never at the source-space scale).
 		bool spansClipCapture = false;
+		//! The clip's pitch mode when this mapping's scale was last derived.
+		//! A pitch-mode transition changes the speed at which the very same
+		//! buffer is consumed (Resample reads the source at the ratio's speed,
+		//! degraded Stretch reads it at its natural speed), so a mapping whose
+		//! recorded mode no longer matches the clip's carries a stale scale and
+		//! must be re-derived instead of kept. -1 until recorded.
+		int pitchModeAtCapture = -1;
 		//! True once a mapping has been captured; false means "no frozen
 		//! mapping, derive the waveform from the clip's live state".
 		bool valid = false;
@@ -183,8 +224,11 @@ private:
 	//! Capture the mapping that is on screen right now into m_displayMapping.
 	//! Used by the ON -> OFF toolbar transition (freeze) and by updateSample
 	//! (keep the frozen mapping in step with legitimate edits). With
-	//! @a preToggleStretch the spans-clip mapping is captured from the
-	//! pre-toggle state, as if the toolbar were still ON.
+	//! @a preToggleStretch the drawing is captured from the pre-toggle state,
+	//! as if the toolbar were still ON, but playback-faithfully: the buffer
+	//! playback reads, the audible window at the speed playback consumes it,
+	//! anchored at the audio's absolute timeline position -- never an
+	//! edge-to-edge stretch across the clip's full length.
 	void captureDisplayMapping(bool preToggleStretch = false);
 
 	//! The frozen-mapping plan: the captured mapping rescaled for the

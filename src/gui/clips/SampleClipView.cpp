@@ -176,7 +176,21 @@ void SampleClipView::updateSample()
 			}
 		}
 
-		if (m_displayMapping.buffer == liveDrawn)
+		// A pitch-mode transition changes the speed at which the very same
+		// buffer is consumed: Resample reads the source at the ratio's speed,
+		// degraded Stretch reads it at its natural speed. An ordinary edit
+		// (a trim, an extension) never does, which is why the same-buffer
+		// branch below deliberately preserves the frozen scale -- but a
+		// mapping captured under another pitch mode carries a scale that no
+		// longer matches what is audible, and keeping it would draw the
+		// previous mode's transformation. Such a mapping is re-derived by the
+		// branch that makes the same decision playback does.
+		const auto pitchModeChangedSinceCapture
+			= m_displayMapping.pitchModeAtCapture >= 0
+			&& m_displayMapping.pitchModeAtCapture
+				!= static_cast<int>(m_clip->pitchMode());
+
+		if (m_displayMapping.buffer == liveDrawn && !pitchModeChangedSinceCapture)
 		{
 			if (m_displayMapping.spansClipCapture)
 			{
@@ -194,7 +208,9 @@ void SampleClipView::updateSample()
 		}
 		else if (liveDrawn == &m_clip->m_sample)
 		{
-			// The clip now plays its source again. The transformation the
+			// The clip plays its source, either because it stopped playing a
+			// stretched buffer or because the pitch mode changed while the
+			// source stayed drawn. The transformation the
 			// drawing must follow is the one playback actually uses, which
 			// depends on the pitch mode:
 			//
@@ -332,6 +348,31 @@ const Sample* SampleClipView::waveformBuffer() const
 }
 
 
+double SampleClipView::playbackTicksPerDrawnFrame(const SampleClip& clip,
+	const Sample& buffer)
+{
+	// The scale must match computePlaybackPlan()'s consumption of this exact
+	// buffer, so the decision is keyed on buffer identity the way playback
+	// keys it: a stretched buffer is read one frame per output frame, the
+	// source is read at the pitch mode's speed.
+	const auto stretched = clip.stretchedSample();
+	if (stretched && &buffer == stretched.get())
+	{
+		return 1.0 / clip.outputFramesPerTick();
+	}
+	if (clip.pitchMode() == SampleClip::PitchMode::Resample)
+	{
+		return clip.outputFramesPerSourceFrame() / clip.outputFramesPerTick();
+	}
+	// Degraded Stretch (or any other mode reading the source): playback
+	// plays the source at its natural speed, not the ratio's.
+	const auto ratio = clip.stretchRatio();
+	const auto naturalScale
+		= clip.outputFramesPerSourceFrame() / (ratio > 0.0 ? ratio : 1.0);
+	return naturalScale / clip.outputFramesPerTick();
+}
+
+
 SampleClipView::WaveformPlan SampleClipView::waveformGeometry(const SampleClip& clip,
 	const Sample& buffer, double pxPerTick, bool stretchMode, double xOffset)
 {
@@ -395,17 +436,38 @@ SampleClipView::WaveformPlan SampleClipView::waveformGeometry(const SampleClip& 
 		return plan;
 	}
 
-	// Toolbar on: every pixel of the clip is audible output, so the buffer
-	// being played is drawn from edge to edge of the clip.
-	plan.x = static_cast<float>(-xOffset);
-	plan.width = static_cast<float>(static_cast<double>(clip.length()) * pxPerTick);
-
 	// Whether the pitch-preserving buffer has landed yet or not, the clip's own
-	// mapping reports the source range that is audible inside this clip, which
-	// is exactly what the listener hears from left edge to right edge.
+	// mapping reports the range that is audible inside this clip -- exactly
+	// what the listener hears. computePlaybackPlan() clamps its read window to
+	// the buffer's end, so output frames past the audible window play silence
+	// no matter how long the clip is: the clip's length is not permission to
+	// manufacture waveform content.
 	const auto mapping = clip.waveformMapping(buffer);
 	plan.sampleStart = mapping.sampleStart;
 	plan.sampleEnd = mapping.sampleEnd;
+
+	// Toolbar on: the drawing agrees with playback. The audible window is
+	// drawn at the speed playback consumes it (the same scale the ON -> OFF
+	// freeze captures), anchored where the audio's first audible frame plays:
+	// max(offset, 0) ticks from the clip's left edge. Clip regions beyond the
+	// audio's end -- or before it, for a leading start-time offset -- stay
+	// visibly empty instead of being filled with stretched audio. When the
+	// audio does span the clip exactly, this is numerically identical to the
+	// edge-to-edge drawing it replaces.
+	const auto windowFrames
+		= (static_cast<double>(mapping.sampleEnd) - static_cast<double>(mapping.sampleStart))
+		* size;
+	if (windowFrames <= 0.0)
+	{
+		plan.width = 0.0f;
+		plan.x = static_cast<float>(-xOffset);
+		return plan;
+	}
+	plan.width = static_cast<float>(windowFrames
+		* playbackTicksPerDrawnFrame(clip, buffer) * pxPerTick);
+	plan.x = static_cast<float>(
+		std::max(0.0, static_cast<double>(clip.startTimeOffset())) * pxPerTick
+		- xOffset);
 
 	return plan;
 }
@@ -530,16 +592,29 @@ void SampleClipView::onEditModeChanged()
 		m_displayMapping = DisplayMapping{};
 		m_displayMappingOwner.reset();
 		updateSample();
+		// Observational instrumentation: prove the toolbar state really
+		// changed and that the mapping was re-derived (not frozen) on ON.
+		StretchDebug::instance().logTrimFromStartView(makeClipId(m_clip),
+			"toolbar toggled ON, mapping re-derived",
+			reinterpret_cast<uintptr_t>(m_displayMapping.buffer),
+			static_cast<int>(m_displayMapping.buffer
+				? m_displayMapping.buffer->sampleSize() : 0),
+			m_displayMapping.sampleStart, m_displayMapping.sampleEnd,
+			m_displayMapping.widthInTicks, m_displayMapping.xInTicks, 0.0);
 		return;
 	}
 
 	// ON -> OFF: the mode has already changed, so derivePlan() would now
-	// produce the source-space mapping. Freeze the mapping that was on
+	// produce the source-space mapping. Freeze the drawing that was on
 	// screen immediately before the toggle instead: capture it from the
-	// pre-toggle state (as if the toolbar were still ON), byte-for-byte.
-	// No re-derivation from the clip's live state, no audio processing,
-	// no reset to the pre-stretch source. The waveform must remain
-	// exactly as it was immediately before the toggle.
+	// pre-toggle state (as if the toolbar were still ON). The capture is
+	// playback-faithful (see captureDisplayMapping): the buffer playback
+	// reads, the audible window at the speed playback consumes it, anchored
+	// at the audio's absolute timeline position. No re-derivation from the
+	// clip's length, no audio processing, no reset to the pre-stretch
+	// source: toggling the toolbar OFF must not change the speed, position
+	// or scale of existing waveform content, and regions without audio
+	// must stay empty.
 	//
 	// updateSample() is called after the mapping is frozen so the cached
 	// thumbnail is rebuilt from the frozen buffer. Without this the
@@ -577,9 +652,17 @@ void SampleClipView::captureDisplayMapping(bool preToggleStretch)
 	//
 	// preToggleStretch: the ON -> OFF toolbar transition calls this AFTER
 	// the mode has already changed, so derivePlan() would produce the
-	// source-space mapping. Passing true captures the spans-clip mapping
-	// from the pre-toggle state instead -- exactly what was on screen
-	// immediately before the toggle.
+	// source-space mapping. Passing true captures the drawing from the
+	// pre-toggle state instead. The capture is playback-faithful, not
+	// edge-to-edge: the drawn window is the clip's audible window in the
+	// buffer playback actually reads (waveformMapping), the width is that
+	// window's duration at the speed playback consumes it, and the anchor
+	// is the audio's absolute timeline position. When the buffer fills the
+	// clip exactly this is numerically identical to the toolbar-on
+	// edge-to-edge drawing; when the clip has empty regions (the clip is
+	// longer than the audible audio) the drawing keeps its playback speed
+	// instead of being stretched to fill them -- toggling the toolbar OFF
+	// must never change the speed, position or scale of existing content.
 	WaveformPlan current;
 	if (preToggleStretch)
 	{
@@ -591,16 +674,22 @@ void SampleClipView::captureDisplayMapping(bool preToggleStretch)
 		const float ticksPerBar = DefaultTicksPerBar * nom / den;
 		const double pxPerTick = ppb / ticksPerBar;
 
+		// The buffer playback reads right now: the stretched one once it is
+		// valid, the source otherwise (degraded Stretch plays the source at
+		// its natural speed, Resample at the ratio's speed -- the scale
+		// decision belongs to waveformGeometry, which makes it by buffer
+		// identity and pitch mode exactly as computePlaybackPlan does).
 		const auto stretched = m_clip->stretchedSample();
 		const Sample& drawn = stretched ? *stretched : m_clip->m_sample;
-		current.buffer = &drawn;
-		// Toolbar-on geometry (see waveformGeometry's spansClip branch): the
-		// buffer is drawn from edge to edge of the clip.
-		current.x = static_cast<float>(-m_paintPixmapXPosition);
-		current.width = static_cast<float>(static_cast<double>(m_clip->length()) * pxPerTick);
-		const auto mapping = m_clip->waveformMapping(drawn);
-		current.sampleStart = mapping.sampleStart;
-		current.sampleEnd = mapping.sampleEnd;
+
+		// One implementation of the toolbar-ON drawing: the freeze captures
+		// exactly what the ON state renders, so the two can never disagree
+		// about the audible window, the playback scale or the anchor. This
+		// path needs the geometry explicitly because derivePlan() below
+		// would consult the toolbar, which has already switched OFF by the
+		// time the transition handler runs.
+		current = waveformGeometry(*m_clip, drawn, pxPerTick,
+			/*stretchMode=*/true, m_paintPixmapXPosition);
 	}
 	else
 	{
@@ -622,6 +711,7 @@ void SampleClipView::captureDisplayMapping(bool preToggleStretch)
 	m_displayMapping.xInTicks = pxPerTick > 0.0 ? (current.x + m_paintPixmapXPosition) / pxPerTick : 0.0;
 	m_displayMapping.startTimeOffsetAtCapture = m_clip->startTimeOffset();
 	m_displayMapping.spansClipCapture = preToggleStretch;
+	m_displayMapping.pitchModeAtCapture = static_cast<int>(m_clip->pitchMode());
 
 	// A mapping is only valid when its source buffer actually holds audio.
 	// Capturing while the sample is still being loaded (or has been replaced
@@ -713,6 +803,8 @@ void SampleClipView::refreshSourceSpaceMapping()
 	// to, so frozenPlan()'s offset-delta compensation contributes exactly
 	// zero for this mapping and the drawing stays byte-for-byte identical.
 	m_displayMapping.startTimeOffsetAtCapture = m_clip->startTimeOffset();
+	// The mapping now reflects the clip's current pitch mode as well.
+	m_displayMapping.pitchModeAtCapture = static_cast<int>(m_clip->pitchMode());
 
 	const auto afterSize = static_cast<double>(buffer.sampleSize());
 	const auto afterFrames = (m_displayMapping.sampleEnd - m_displayMapping.sampleStart) * afterSize;
@@ -791,6 +883,10 @@ void SampleClipView::refreshSpansClipMapping()
 	// compensation in frozenPlan() must contribute zero from now on: record
 	// the offset the mapping now corresponds to.
 	m_displayMapping.startTimeOffsetAtCapture = m_clip->startTimeOffset();
+	// The scale kept here is the one derived for (or preserved through) the
+	// clip's current pitch mode; record it so a later mode transition is
+	// detected as a stale scale rather than preserved again.
+	m_displayMapping.pitchModeAtCapture = static_cast<int>(m_clip->pitchMode());
 
 	const auto afterRatio = m_displayMapping.widthInTicks / windowFrames;
 	StretchDebug::instance().logTrimFromStartView(makeClipId(m_clip),
