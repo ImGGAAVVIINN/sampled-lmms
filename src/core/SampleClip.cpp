@@ -933,13 +933,39 @@ void SampleClip::stretchToLength(const TimePos& newLength)
 	const auto ratioOld = m_stretchRatio > 0.0 ? m_stretchRatio : 1.0;
 	const auto naturalAudible = std::max(1.0, natural - skipped / ratioOld);
 	const auto leading = std::max(0, static_cast<int>(startTimeOffset()));
-	const auto audible = std::max(1.0, static_cast<double>(clamped - leading));
+	// length() is still the pre-drag length here: Clip::changeLength happens
+	// below, after the ratio is computed.
+	const auto oldAudibleSpan = std::max(1.0, static_cast<double>(length()) - leading);
+	// The left edge is the anchor of a right-edge drag, so every distance
+	// measured from it scales by r = new length / old length: the audio, the
+	// leading empty margin and the trailing empty margin all grow or shrink
+	// by the same factor. The audio actually covering the audible span right
+	// now is naturalAudible * ratioOld -- but never more than the span
+	// itself, because an over-extended clip (an ordinary trim past the source
+	// end) carries an empty tail that is silence, not audio. Scaling that
+	// audio by r preserves the audio-to-tail relationship instead of
+	// absorbing the tail (or the head) into the stretched audio.
+	const auto r = static_cast<double>(clamped)
+		/ std::max(1.0, static_cast<double>(length()));
+	const auto audioNow = std::min(oldAudibleSpan, naturalAudible * ratioOld);
+	const auto audible = std::max(1.0, audioNow * r);
 	if (natural > 0.0)
 	{
 		m_stretchRatio = std::clamp(audible / naturalAudible, 0.01, 100.0);
-		if (skipped > 0.0)
+		if (offset > 0.0)
 		{
-			// Keep the left edge anchored at the same source frame.
+			// Leading empty margin, measured from the anchored left edge:
+			// it scales with the drag like every other distance. Leaving it
+			// fixed would let the audio grow over it and absorb the head.
+			setStartTimeOffset(TimePos(std::lround(offset * r)));
+		}
+		else if (skipped > 0.0)
+		{
+			// A left trim's skipped audio stays recoverable and the left
+			// edge keeps playing exactly the source frame it played before:
+			// the same audio stays hidden, merely expressed in more (or
+			// fewer) stretched ticks. Rescaling with the ratio also makes
+			// repeated calls idempotent: skipped / ratio is invariant.
 			setStartTimeOffset(
 				TimePos(std::lround(offset * m_stretchRatio / ratioOld)));
 		}
@@ -983,12 +1009,36 @@ void SampleClip::stretchFromStart(const TimePos& newPos)
 	const auto ratioOld = m_stretchRatio > 0.0 ? m_stretchRatio : 1.0;
 	const auto naturalAudible = std::max(1.0, natural - skipped / ratioOld);
 	const auto leading = std::max(0, static_cast<int>(startTimeOffset()));
-	const auto audible = std::max(1.0, static_cast<double>(newLength - leading));
+	// length() is still the pre-drag length here: movePosition and
+	// Clip::changeLength happen below, after the ratio is computed.
+	const auto oldAudibleSpan = std::max(1.0, static_cast<double>(length()) - leading);
+	// The right edge is the anchor of a left-edge drag, so every distance
+	// measured from it scales by r = new length / old length (the mirror of
+	// stretchToLength, which anchors the left edge): A0' = C1 - (C1 - A0) r
+	// and A1' = C1 - (C1 - A1) r. The audio sits between the leading and
+	// trailing empty margins, so it scales by r too -- a trailing empty
+	// region must scale proportionally and must never be absorbed into the
+	// audio, and a leading empty region must scale rather than stay fixed
+	// while the audio grows over the anchored right edge.
+	const auto r = static_cast<double>(newLength)
+		/ std::max(1.0, static_cast<double>(length()));
+	const auto audioNow = std::min(oldAudibleSpan, naturalAudible * ratioOld);
+	const auto audible = std::max(1.0, audioNow * r);
 	if (natural > 0.0)
 	{
 		m_stretchRatio = std::clamp(audible / naturalAudible, 0.01, 100.0);
-		if (skipped > 0.0)
+		if (offset > 0.0)
 		{
+			// Leading empty margin: it is measured from the clip's left
+			// edge, which moves with this drag, and scales with r like
+			// every other distance. Leaving it fixed would let the audio
+			// grow over the anchored right edge and absorb the tail.
+			setStartTimeOffset(TimePos(std::lround(offset * r)));
+		}
+		else if (skipped > 0.0)
+		{
+			// A left trim's skipped audio stays recoverable and the audible
+			// start keeps playing the same source frame (see stretchToLength).
 			setStartTimeOffset(
 				TimePos(std::lround(offset * m_stretchRatio / ratioOld)));
 		}

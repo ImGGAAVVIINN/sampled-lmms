@@ -250,6 +250,82 @@ void setRatio(SampleClip* clip, double ratio)
 	waitForStretched();
 }
 
+/**
+ * @brief Build the clip the left-edge regression is reported on:
+ *
+ *   8 s sample -> stretched to 16 s of audio filling the clip,
+ *   over-extended by an ordinary trim to 20 s (4 s empty tail),
+ *   then over-extended on its left side by an ordinary trim to 24 s
+ *   (4 s empty head, 16 s audio, 4 s empty tail).
+ *
+ * Every stage is one the GUI can actually perform: `stretchToLength` is
+ * the toolbar-ON right-edge drag, `trimToLength`/`trimFromStart` are the
+ * toolbar-OFF drags. The clip is placed 30 s into the timeline so its
+ * left edge has room to move, exactly as it does on a real track.
+ */
+ClipSetup clipWithHeadAndTail()
+{
+	auto setup = createClip(makeSineBuffer(8 * 44100, 44100));
+	auto* clip = setup.clip;
+	clip->movePosition(ticksForSeconds(30.0));
+
+	// 8 s audio stretched to 16 s: the audio fills the clip.
+	const auto filled = lengthForRatio(clip, 2.0);
+	clip->stretchToLength(filled);
+
+	// +4 s on the right: a 4 s empty tail appears, ratio untouched.
+	clip->trimToLength(TimePos(filled.getTicks() + ticksForSeconds(4.0).getTicks()));
+
+	// -4 s on the left: a 4 s empty head appears, ratio untouched.
+	clip->trimFromStart(TimePos(clip->startPosition().getTicks()
+		- ticksForSeconds(4.0).getTicks()));
+
+	return setup;
+}
+
+/**
+ * @brief The [head | audio | tail] partition of a clip, in seconds.
+ *
+ * head  = startTimeOffset()
+ * audio = the retained source range at the current ratio
+ * tail  = whatever the clip has left over
+ * The three must add up to the clip's length, which is what makes an
+ * absorbed empty region show up as a failure instead of a silent reshuffle.
+ */
+struct Partition { double head; double audio; double tail; };
+
+Partition partitionOf(const SampleClip* clip)
+{
+	const auto oft = clip->outputFramesPerTick();
+	const auto toSeconds = [oft](double ticks) { return ticks * oft / engineRate(); };
+	const auto head = toSeconds(static_cast<double>(clip->startTimeOffset()));
+	const auto audio = toSeconds(clip->sourceRangeTicks() * clip->stretchRatio());
+	const auto length = toSeconds(static_cast<double>(clip->length().getTicks()));
+	return {head, audio, length - head - audio};
+}
+
+/**
+ * @brief Assert a clip's [head | audio | tail] partition, in seconds.
+ *
+ * A helper rather than inline QVERIFY2s so every test states the expected
+ * partition the same way. Failures are recorded per check; the caller's
+ * remaining checks still run, so a single bad stage reports every region
+ * it got wrong, not just the first.
+ */
+void verifyPartition(const char* what, const Partition& p,
+	double head, double audio, double tail)
+{
+	QVERIFY2(std::abs(p.head - head) < 0.02,
+		qPrintable(QStringLiteral("%1: leading empty region should be %2 s, got %3 s")
+			.arg(what).arg(head).arg(p.head)));
+	QVERIFY2(std::abs(p.audio - audio) < 0.02,
+		qPrintable(QStringLiteral("%1: audio should be %2 s, got %3 s")
+			.arg(what).arg(audio).arg(p.audio)));
+	QVERIFY2(std::abs(p.tail - tail) < 0.02,
+		qPrintable(QStringLiteral("%1: trailing empty region should be %2 s, got %3 s")
+			.arg(what).arg(tail).arg(p.tail)));
+}
+
 } // namespace
 
 
@@ -1984,6 +2060,287 @@ private slots:
 		QCOMPARE(clip2->pitchMode(), SampleClip::PitchMode::Stretch);
 		// ratio==1.0 means refreshStretchBuffer returns early; no job is queued.
 		QVERIFY(SampleStretchManager::instance().jobsCompleted() == jobsBeforeSave);
+	}
+
+	/**
+	 * @brief Regression: a toolbar-ON right-edge stretch of a clip that
+	 * already has an empty tail must scale the audio and the tail together.
+	 *
+	 * Exact reproduction of the reported defect:
+	 *   1. A clip's audio is stretched to 16 s and fills the clip.
+	 *   2. An ordinary (toolbar-OFF) edit over-extends the clip to 20 s,
+	 *      leaving a 4 s empty tail after the audio.
+	 *   3. Toolbar Stretch edit mode drags the right edge from 20 s to 24 s.
+	 *
+	 * The drag must grow the *audio* by the same factor as the clip's audible
+	 * span (24/20), preserving the audio-to-tail relationship: audio 19.2 s,
+	 * tail 4.8 s. The defect treated the whole clip length as audio, computing
+	 * ratio = 24/16 = 3.0 and absorbing the tail into the stretched waveform
+	 * (audio 24 s, tail gone).
+	 */
+	void stretchingOverExtendedClipPreservesEmptyTail()
+	{
+		auto setup = createClip(makeSineBuffer(8 * 44100, 44100));
+		auto* clip = setup.clip;
+		QCOMPARE(clip->pitchMode(), SampleClip::PitchMode::Resample);
+
+		// Stage 1: stretch the 8 s sample to 16 s; the audio fills the clip.
+		const auto stretched = lengthForRatio(clip, 2.0);
+		clip->stretchToLength(stretched);
+		QVERIFY2(std::abs(clip->stretchRatio() - 2.0) < 0.01,
+			qPrintable(QStringLiteral("stage 1 ratio should be 2, got %1")
+				.arg(clip->stretchRatio())));
+
+		// Stage 2: over-extend with an ordinary trim: 20 s clip, 4 s empty tail.
+		// A trim never re-stretches, so the ratio stays 2 and the audio still
+		// ends at 16 s.
+		const auto withTail = TimePos(stretched.getTicks() + ticksForSeconds(4.0).getTicks());
+		clip->trimToLength(withTail);
+		QCOMPARE(clip->stretchRatio(), 2.0);
+
+		// Stage 3: the toolbar-ON right-edge drag: 20 s -> 24 s.
+		const auto dragged = TimePos(stretched.getTicks() + ticksForSeconds(8.0).getTicks());
+		clip->stretchToLength(dragged);
+
+		// The audio must grow by the span's growth factor (24/20), not by
+		// 24/16: ratio = 2.0 * 24/20 = 2.4.
+		QVERIFY2(std::abs(clip->stretchRatio() - 2.4) < 0.01,
+			qPrintable(QStringLiteral("drag must scale audio by 24/20: ratio should be "
+				"2.4, got %1").arg(clip->stretchRatio())));
+
+		// The audio's timeline duration is the source range at the new ratio:
+		// 8 s * 2.4 = 19.2 s, and the tail is 24 - 19.2 = 4.8 s = 4 s * 24/20.
+		const auto audioTicks = clip->sourceRangeTicks() * clip->stretchRatio();
+		const auto expectedAudio = ticksForSeconds(19.2).getTicks();
+		QVERIFY2(std::abs(audioTicks - expectedAudio) < 2.0,
+			qPrintable(QStringLiteral("audio must end at 19.2 s: %1 ticks vs %2")
+				.arg(audioTicks).arg(expectedAudio)));
+		const auto tailTicks = clip->length().getTicks() - audioTicks;
+		const auto expectedTail = ticksForSeconds(4.8).getTicks();
+		QVERIFY2(std::abs(tailTicks - expectedTail) < 2.0,
+			qPrintable(QStringLiteral("empty tail must scale to 4.8 s: %1 ticks vs %2")
+				.arg(tailTicks).arg(expectedTail)));
+
+		// Playback must end with the audio at ~19.2 s, not fill the 24 s clip.
+		const auto rendered = renderAt(clip, 0.0);
+		const auto expectedFrames = 19.2 * engineRate();
+		QVERIFY2(std::abs(static_cast<double>(rendered.size()) - expectedFrames)
+				< 0.05 * expectedFrames,
+			qPrintable(QStringLiteral("rendered %1 frames, expected ~%2 for 19.2 s")
+				.arg(rendered.size()).arg(static_cast<qulonglong>(expectedFrames))));
+	}
+
+	/**
+	 * @brief Same defect in Pitch Mode Stretch: the regenerated stretched
+	 * buffer must cover the scaled audio (19.2 s), not the whole 24 s clip.
+	 */
+	void stretchingOverExtendedClipPreservesEmptyTailInStretchMode()
+	{
+		auto setup = createClip(makeSineBuffer(8 * 44100, 44100));
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+
+		// Stage 1: stretch to 16 s and let the pitch-preserving buffer land.
+		const auto stretched = lengthForRatio(clip, 2.0);
+		clip->stretchToLength(stretched);
+		waitForStretched();
+		QVERIFY2(clip->stretchedSample() != nullptr,
+			"stage 1 must produce a stretched buffer");
+		QVERIFY2(std::abs(clip->stretchRatio() - 2.0) < 0.01,
+			qPrintable(QStringLiteral("stage 1 ratio should be 2, got %1")
+				.arg(clip->stretchRatio())));
+
+		// Stage 2: over-extend with an ordinary trim: 20 s clip, 4 s empty tail.
+		const auto withTail = TimePos(stretched.getTicks() + ticksForSeconds(4.0).getTicks());
+		clip->trimToLength(withTail);
+		QCOMPARE(clip->stretchRatio(), 2.0);
+
+		// Stage 3: the toolbar-ON right-edge drag: 20 s -> 24 s.
+		const auto dragged = TimePos(stretched.getTicks() + ticksForSeconds(8.0).getTicks());
+		clip->stretchToLength(dragged);
+		waitForStretched();
+
+		QVERIFY2(std::abs(clip->stretchRatio() - 2.4) < 0.01,
+			qPrintable(QStringLiteral("drag must scale audio by 24/20: ratio should be "
+				"2.4, got %1").arg(clip->stretchRatio())));
+
+		// The regenerated buffer is built from the source range at the new
+		// ratio: 8 s * 2.4 = 19.2 s of audio -- the tail is not in it.
+		const auto stretchedBuf = clip->stretchedSample();
+		QVERIFY2(stretchedBuf != nullptr,
+			"the drag must regenerate the stretched buffer");
+		const auto bufSeconds = stretchedBuf->sampleSize() / static_cast<double>(engineRate());
+		QVERIFY2(std::abs(bufSeconds - 19.2) < 0.15,
+			qPrintable(QStringLiteral("stretched buffer must hold 19.2 s of audio, got %1 s")
+				.arg(bufSeconds)));
+	}
+
+	/**
+	 * @brief Regression (left edge): a toolbar-ON left-edge stretch of a clip
+	 * that already has an empty tail must scale the audio *and* the tail.
+	 *
+	 * The reported defect: dragging the LEFT edge outward expands the audio to
+	 * the fixed right edge, so the trailing empty region disappears.
+	 *
+	 *   [4 s EMPTY | 16 s AUDIO | 4 s EMPTY]  (24 s clip)
+	 *     -> 2x left-edge drag -> 48 s clip
+	 *   required:  [8 s EMPTY | 32 s AUDIO | 8 s EMPTY]
+	 *   defect:    [4 s EMPTY | 44 s AUDIO | 0 s EMPTY]
+	 *
+	 * The right edge is the anchor (it cannot move: `stretchFromStart` keeps
+	 * endPosition() fixed), so every distance measured from it scales by
+	 * r = new length / old length -- which is the directive's
+	 *   A0' = C1 - (C1 - A0) r,   A1' = C1 - (C1 - A1) r.
+	 */
+	void stretchingLeftEdgeOverExtendedClipPreservesEmptyTail()
+	{
+		auto setup = clipWithHeadAndTail();
+		auto* clip = setup.clip;
+		QCOMPARE(clip->pitchMode(), SampleClip::PitchMode::Resample);
+
+		// The starting partition: 4 s head, 16 s audio, 4 s tail, 24 s clip.
+		verifyPartition("before the drag", partitionOf(clip), 4.0, 16.0, 4.0);
+		QVERIFY2(std::abs(clip->stretchRatio() - 2.0) < 0.01,
+			qPrintable(QStringLiteral("stage ratio should be 2, got %1")
+				.arg(clip->stretchRatio())));
+
+		const auto endBefore = clip->endPosition();
+		const auto oldLength = clip->length();
+
+		// Toolbar-ON left-edge drag that doubles the clip: the right edge stays put.
+		const auto doubled = TimePos(oldLength.getTicks() * 2);
+		clip->stretchFromStart(TimePos(clip->endPosition().getTicks() - doubled.getTicks()));
+
+		QCOMPARE(clip->endPosition(), endBefore);
+		QCOMPARE(clip->length(), doubled);
+
+		// r = 2: ratio 2 -> 4, and all three regions double.
+		QVERIFY2(std::abs(clip->stretchRatio() - 4.0) < 0.01,
+			qPrintable(QStringLiteral("a 2x left-edge drag must scale the ratio to 4, got %1")
+				.arg(clip->stretchRatio())));
+		verifyPartition("after a 2x left-edge drag", partitionOf(clip), 8.0, 32.0, 8.0);
+
+		// Playback agrees with the partition: the audio the plan produces is
+		// 32 s long, so the clip's last 8 s play silence.
+		const auto rendered = renderAt(clip, 0.0);
+		const auto expectedFrames = 32.0 * engineRate();
+		QVERIFY2(std::abs(static_cast<double>(rendered.size()) - expectedFrames)
+				< 0.02 * expectedFrames,
+			qPrintable(QStringLiteral("rendered %1 frames, expected ~%2 for 32 s")
+				.arg(rendered.size()).arg(static_cast<qulonglong>(expectedFrames))));
+	}
+
+	/**
+	 * @brief Same left-edge regression in Pitch Mode Stretch: the regenerated
+	 * stretched buffer must hold the scaled audio (32 s), not the whole clip.
+	 */
+	void stretchingLeftEdgeOverExtendedClipPreservesEmptyTailInStretchMode()
+	{
+		auto setup = clipWithHeadAndTail();
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+		waitForStretched();
+
+		const auto endBefore = clip->endPosition();
+		const auto doubled = TimePos(clip->length().getTicks() * 2);
+		clip->stretchFromStart(TimePos(clip->endPosition().getTicks() - doubled.getTicks()));
+		waitForStretched();
+
+		QCOMPARE(clip->endPosition(), endBefore);
+		QVERIFY2(std::abs(clip->stretchRatio() - 4.0) < 0.01,
+			qPrintable(QStringLiteral("a 2x left-edge drag must scale the ratio to 4, got %1")
+				.arg(clip->stretchRatio())));
+		verifyPartition("after a 2x left-edge drag", partitionOf(clip), 8.0, 32.0, 8.0);
+
+		const auto stretchedBuf = clip->stretchedSample();
+		QVERIFY2(stretchedBuf != nullptr, "the drag must regenerate the stretched buffer");
+		const auto bufSeconds = stretchedBuf->sampleSize() / static_cast<double>(engineRate());
+		QVERIFY2(std::abs(bufSeconds - 32.0) < 0.15,
+			qPrintable(QStringLiteral("stretched buffer must hold 32 s of audio, got %1 s")
+				.arg(bufSeconds)));
+	}
+
+	/**
+	 * @brief The mirror case: a toolbar-ON right-edge drag of a clip that has
+	 * an empty HEAD as well as an empty tail must scale all three regions.
+	 *
+	 * The left edge is the anchor here, so the same r applies:
+	 *   A0' = C0 + (A0 - C0) r,   A1' = C0 + (A1 - C0) r.
+	 * Both directions are one transformation, just anchored at opposite ends.
+	 */
+	void stretchingRightEdgeOverClipWithHeadAndTailPreservesBothMargins()
+	{
+		auto setup = clipWithHeadAndTail();
+		auto* clip = setup.clip;
+		verifyPartition("before the drag", partitionOf(clip), 4.0, 16.0, 4.0);
+
+		const auto startBefore = clip->startPosition();
+		const auto doubled = TimePos(clip->length().getTicks() * 2);
+		clip->stretchToLength(doubled);
+
+		QCOMPARE(clip->startPosition(), startBefore);
+		QCOMPARE(clip->length(), doubled);
+		QVERIFY2(std::abs(clip->stretchRatio() - 4.0) < 0.01,
+			qPrintable(QStringLiteral("a 2x right-edge drag must scale the ratio to 4, got %1")
+				.arg(clip->stretchRatio())));
+		verifyPartition("after a 2x right-edge drag", partitionOf(clip), 8.0, 32.0, 8.0);
+	}
+
+	/**
+	 * @brief A non-integer factor, and a shrink, must scale the regions too.
+	 *
+	 * Left-edge drags in both directions: outward (1.5x) then inward (0.5x).
+	 * The right edge never moves, and neither region is ever absorbed.
+	 */
+	void leftEdgeStretchScalesRegionsByNonIntegerFactor()
+	{
+		auto setup = clipWithHeadAndTail();
+		auto* clip = setup.clip;
+		const auto endBefore = clip->endPosition();
+
+		// 24 s -> 36 s (r = 1.5): 6 s head, 24 s audio, 6 s tail.
+		const auto grown = TimePos(clip->length().getTicks() * 3 / 2);
+		clip->stretchFromStart(TimePos(clip->endPosition().getTicks() - grown.getTicks()));
+		QCOMPARE(clip->endPosition(), endBefore);
+		QVERIFY2(std::abs(clip->stretchRatio() - 3.0) < 0.01,
+			qPrintable(QStringLiteral("r = 1.5 must give ratio 3, got %1")
+				.arg(clip->stretchRatio())));
+		verifyPartition("after r = 1.5", partitionOf(clip), 6.0, 24.0, 6.0);
+
+		// 36 s -> 18 s (r = 0.5): 3 s head, 12 s audio, 3 s tail.
+		const auto shrunk = TimePos(clip->length().getTicks() / 2);
+		clip->stretchFromStart(TimePos(clip->endPosition().getTicks() - shrunk.getTicks()));
+		QCOMPARE(clip->endPosition(), endBefore);
+		QVERIFY2(std::abs(clip->stretchRatio() - 1.5) < 0.01,
+			qPrintable(QStringLiteral("r = 0.5 must give ratio 1.5, got %1")
+				.arg(clip->stretchRatio())));
+		verifyPartition("after r = 0.5", partitionOf(clip), 3.0, 12.0, 3.0);
+	}
+
+	/**
+	 * @brief The plain case must keep working: a clip whose audio fills it
+	 * end to end still stretches to fill the clip when the left edge moves.
+	 *
+	 * With no empty head and no empty tail, r = new length / old length is the
+	 * same factor the audio needs, so the drag behaves exactly as it always
+	 * did -- the fix must not turn a plain stretch into a partial one.
+	 */
+	void leftEdgeStretchOfFullyFilledClipStillFillsIt()
+	{
+		auto setup = createClip(makeSineBuffer(8 * 44100, 44100));
+		auto* clip = setup.clip;
+		clip->movePosition(ticksForSeconds(30.0));
+
+		const auto filled = lengthForRatio(clip, 2.0);
+		clip->stretchToLength(filled);
+		verifyPartition("before the drag", partitionOf(clip), 0.0, 16.0, 0.0);
+
+		const auto doubled = TimePos(filled.getTicks() * 2);
+		clip->stretchFromStart(TimePos(clip->endPosition().getTicks() - doubled.getTicks()));
+
+		QVERIFY2(std::abs(clip->stretchRatio() - 4.0) < 0.01,
+			qPrintable(QStringLiteral("ratio should be 4, got %1").arg(clip->stretchRatio())));
+		verifyPartition("after the drag", partitionOf(clip), 0.0, 32.0, 0.0);
 	}
 };
 

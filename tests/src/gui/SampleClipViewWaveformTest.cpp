@@ -621,6 +621,10 @@ private slots:
 		// Step 4: captured the stretched buffer and its geometry while toolbar was ON.
 		const auto stretchedOn = clip->stretchedSample();
 		QVERIFY(stretchedOn != nullptr);
+		// The audio fills the 16 s clip here, so the frozen waveform spans
+		// exactly the audio. This is the width the trim below must preserve.
+		const auto planBefore = SampleClipView::waveformGeometry(*clip, *stretchedOn,
+			PxPerTick, /*stretchMode=*/true, NoScroll);
 
 		// Step 5: Disable toolbar Stretch.
 		// This is where the bug manifested: waveformBuffer() would return the
@@ -645,13 +649,22 @@ private slots:
 		QVERIFY2(bufAfterExtend == stretchedOn.get(),
 			"a trim must not change the frozen stretched waveform");
 
-		// The geometry should be drawn stretched across the full clip width,
-		// not reverted to source-space drawing at natural scale.
+		// The frozen geometry must survive the trim unchanged: the waveform
+		// still spans exactly the stretched audio, and the trim's extra empty
+		// tail must stay empty. The playback plan produces silence from the
+		// audio's end to the clip's end, so the waveform must not depict
+		// audio there -- the old assertion demanded the waveform span the
+		// full extended clip, which is the edge-to-edge defect the
+		// playback-faithful geometry exists to prevent.
 		const auto drawStretched = true;
 		const auto planAfter = SampleClipView::waveformGeometry(*clip, *bufAfterExtend,
 			PxPerTick, drawStretched, NoScroll);
-		QVERIFY2(std::abs(planAfter.width - static_cast<float>(newLength)) < 1.0f,
-			qPrintable(QStringLiteral("waveform must span the extended clip: %1 vs %2")
+		QVERIFY2(std::abs(planAfter.width - planBefore.width) < 1.0f,
+			qPrintable(QStringLiteral("the trim must not change the frozen stretched "
+				"width: %1 vs %2").arg(planAfter.width).arg(planBefore.width)));
+		QVERIFY2(std::abs(planAfter.width - static_cast<float>(newLength)) > 1.0f,
+			qPrintable(QStringLiteral("the empty tail must not be drawn as audio: "
+				"width %1 must differ from the clip length %2")
 				.arg(planAfter.width).arg(static_cast<float>(newLength))));
 
 		// Explicitly verify it does NOT revert to source-space geometry:
