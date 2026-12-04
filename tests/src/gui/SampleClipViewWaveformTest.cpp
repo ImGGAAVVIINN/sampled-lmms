@@ -1020,6 +1020,256 @@ private slots:
 		view->close();
 		delete view;
 	}
+
+	/**
+	 * @brief Regression (right-edge drag preview): while a Stretch-mode drag
+	 * is still being processed, the waveform must already show the audio the
+	 * way the finished stretch will present it -- at the ratio's speed,
+	 * spanning the dragged length -- instead of reverting to the original
+	 * audio's length, and the commit must not move it.
+	 *
+	 * The old behaviour: during the drag (and while the worker computed the
+	 * result after release) the source was drawn at its natural scale inside
+	 * the growing clip, so the preview showed the original length and jumped
+	 * to the stretched geometry only when the buffer landed.
+	 */
+	void stretchPreviewTracksRightDragAndMatchesFinalGeometry()
+	{
+		auto buffer = makeTwoToneBuffer(framesOf(8.0), engineRate());
+		auto* view = createClipWithView(buffer);
+		SampleClip* clip = dynamic_cast<SampleClip*>(view->model());
+		QVERIFY2(clip != nullptr, "view model must be a SampleClip");
+		const auto natural = clip->sampleLength();
+		clip->changeLength(natural);
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+
+		auto* editor = getGUI()->songEditor()->m_editor;
+		QVERIFY2(editor != nullptr, "SongEditor must exist in the test GUI");
+		editor->setEditMode(SongEditor::EditMode::Stretch);
+
+		// Reference scale of the live drawing before the drag: with the
+		// toolbar ON, ratio 1 and nothing pending, the source is drawn at its
+		// natural length, so the live pixels-per-tick falls out of the plan.
+		const auto prePlan = view->waveformPlan();
+		QVERIFY2(prePlan.buffer == &clip->sample(),
+			"before any stretch the drawing must use the source");
+		const double livePxPerTick = prePlan.width / static_cast<double>(natural);
+		QVERIFY2(livePxPerTick > 0.0, "live zoom must be positive");
+
+		// The drag: press opens the batch, the move doubles the clip. No
+		// waitForStretched() -- the result must not exist yet.
+		clip->beginStretchRequestBatch();
+		clip->stretchToLength(TimePos(natural * 2));
+		QVERIFY2(clip->stretchPreviewPending(),
+			"the drag must put the preview into its pending state");
+
+		// The live drawing during the drag: the source, at the ratio's speed.
+		const auto livePreview = view->waveformPlan();
+		QVERIFY2(livePreview.buffer == &clip->sample(),
+			"while pending the drawing must still use the source buffer");
+		QVERIFY2(std::abs(livePreview.width - 2.0 * static_cast<double>(natural) * livePxPerTick) < 1.0f,
+			qPrintable(QStringLiteral("the drag preview must span the dragged length "
+				"(expected %1 px, got %2 px)")
+				.arg(2.0 * natural * livePxPerTick).arg(livePreview.width)));
+		QVERIFY2(std::abs(livePreview.x + view->m_paintPixmapXPosition) < 1.0f,
+			"the preview must stay anchored at the clip's left edge");
+
+		// The pure geometry the preview must realize: identical to the live
+		// drawing and to what the finished stretched buffer will occupy.
+		const auto preview = SampleClipView::waveformGeometry(*clip, clip->sample(),
+			PxPerTick, true, NoScroll);
+		QVERIFY2(std::abs(preview.width - 2.0 * static_cast<double>(natural)) < 1.0f,
+			qPrintable(QStringLiteral("preview width must be the dragged duration in ticks: "
+				"%1 vs %2").arg(preview.width).arg(2.0 * natural)));
+		QVERIFY2(std::abs(preview.sampleStart) < 0.01f && preview.sampleEnd > 0.99f,
+			qPrintable(QStringLiteral("the whole source must be audible across the preview: "
+				"[%1, %2]").arg(preview.sampleStart).arg(preview.sampleEnd)));
+
+		// Release: the request is issued, still pending while it computes.
+		clip->endStretchRequestBatch();
+		QVERIFY2(clip->stretchPreviewPending(),
+			"the preview must stay pending while the result is computed");
+		const auto duringProcessing = view->waveformPlan();
+		QVERIFY2(std::abs(duringProcessing.width - livePreview.width) < 1.0f,
+			"the preview must not change while the result is being computed");
+
+		// The result lands: the committed buffer must draw exactly where the
+		// preview drew -- same window, same width, same anchor. No jump.
+		waitForStretched();
+		QVERIFY2(!clip->stretchPreviewPending(),
+			"the delivered result must end the pending state");
+		const auto stretched = clip->stretchedSample();
+		QVERIFY2(stretched != nullptr, "the stretch must have committed");
+		const auto finalPlan = view->waveformPlan();
+		QVERIFY2(finalPlan.buffer == stretched.get(),
+			"after the commit the drawing must use the stretched buffer");
+		QVERIFY2(std::abs(finalPlan.width - preview.width * livePxPerTick) < 1.0f,
+			qPrintable(QStringLiteral("the commit must not change the drawn width: "
+				"expected %1 px, got %2 px")
+				.arg(preview.width * livePxPerTick).arg(finalPlan.width)));
+		QVERIFY2(std::abs(finalPlan.x - livePreview.x) < 1.0f,
+			"the commit must not move the waveform horizontally");
+		QVERIFY2(std::abs(finalPlan.sampleStart - preview.sampleStart) < 0.01f
+			&& std::abs(finalPlan.sampleEnd - preview.sampleEnd) < 0.01f,
+			qPrintable(QStringLiteral("the commit must not change the drawn window: "
+				"[%1, %2] vs [%3, %4]")
+				.arg(finalPlan.sampleStart).arg(finalPlan.sampleEnd)
+				.arg(preview.sampleStart).arg(preview.sampleEnd)));
+
+		view->close();
+		delete view;
+	}
+
+	/**
+	 * @brief Regression (left-edge drag preview): the same preview contract
+	 * for a left-edge drag over a clip with a leading empty margin -- the
+	 * margin must scale proportionally, the audio must stay anchored away
+	 * from the clip's left edge, and the commit must not move anything.
+	 */
+	void stretchPreviewTracksLeftDragAndPreservesMargins()
+	{
+		auto buffer = makeTwoToneBuffer(framesOf(8.0), engineRate());
+		auto* view = createClipWithView(buffer);
+		SampleClip* clip = dynamic_cast<SampleClip*>(view->model());
+		QVERIFY2(clip != nullptr, "view model must be a SampleClip");
+		const auto natural = clip->sampleLength();
+		clip->changeLength(natural);
+		// Room to extend the left edge outward: the drag below moves the start
+		// back by the whole clipped length (2 x 1.25 natural), so the clip must
+		// start at least that far from tick 0.
+		clip->movePosition(4 * natural);
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+
+		auto* editor = getGUI()->songEditor()->m_editor;
+		QVERIFY2(editor != nullptr, "SongEditor must exist in the test GUI");
+		editor->setEditMode(SongEditor::EditMode::Stretch);
+
+		// Create a leading empty margin: the clip starts natural/4 ticks
+		// before its audio.
+		clip->trimFromStart(clip->startPosition() - TimePos(natural / 4));
+		QVERIFY2(clip->startTimeOffset() > 0, "the extension must create a leading margin");
+		const auto head = clip->startTimeOffset();
+
+		// Reference scale before the drag (ratio 1, nothing pending).
+		const auto prePlan = view->waveformPlan();
+		const double livePxPerTick = prePlan.width / static_cast<double>(natural);
+		QVERIFY2(livePxPerTick > 0.0, "live zoom must be positive");
+		QVERIFY2(std::abs(prePlan.x + view->m_paintPixmapXPosition
+				- static_cast<double>(head) * livePxPerTick) < 1.0f,
+			"before the drag the audio must sit offset ticks into the clip");
+
+		// Left-edge drag that doubles the clip: the right edge stays fixed,
+		// so the margin and the audio both scale by r = 2.
+		clip->beginStretchRequestBatch();
+		clip->stretchFromStart(TimePos(clip->endPosition().getTicks()
+			- 2 * (clip->length().getTicks())));
+		QVERIFY2(clip->stretchPreviewPending(), "the drag must be pending");
+
+		// The preview: the audio at the ratio's speed, the margin scaled.
+		const auto preview = SampleClipView::waveformGeometry(*clip, clip->sample(),
+			PxPerTick, true, NoScroll);
+		QVERIFY2(std::abs(preview.width - 2.0 * static_cast<double>(natural)) < 1.0f,
+			qPrintable(QStringLiteral("the preview must show the audio at the dragged speed: "
+				"%1 vs %2").arg(preview.width).arg(2.0 * natural)));
+		QVERIFY2(std::abs(preview.x - static_cast<double>(head) * 2.0) < 1.0f,
+			qPrintable(QStringLiteral("the leading margin must scale proportionally: "
+				"expected %1, got %2").arg(2.0 * head).arg(preview.x)));
+		QVERIFY2(preview.x > 0.0f, "the audio must stay anchored away from the left edge");
+		QVERIFY2(std::abs(preview.sampleStart) < 0.01f && preview.sampleEnd > 0.99f,
+			"the whole retained source must be drawn");
+
+		// Release and let the result land: the final drawing must agree with
+		// the preview exactly.
+		clip->endStretchRequestBatch();
+		waitForStretched();
+		const auto stretched = clip->stretchedSample();
+		QVERIFY2(stretched != nullptr, "the stretch must have committed");
+		const auto finalPlan = SampleClipView::waveformGeometry(*clip, *stretched,
+			PxPerTick, true, NoScroll);
+		QVERIFY2(std::abs(finalPlan.width - preview.width) < 1.0f,
+			qPrintable(QStringLiteral("the commit must not change the width: %1 vs %2")
+				.arg(finalPlan.width).arg(preview.width)));
+		QVERIFY2(std::abs(finalPlan.x - preview.x) < 1.0f,
+			qPrintable(QStringLiteral("the commit must not move the waveform: %1 vs %2")
+				.arg(finalPlan.x).arg(preview.x)));
+		QVERIFY2(std::abs(finalPlan.sampleStart - preview.sampleStart) < 0.01f
+			&& std::abs(finalPlan.sampleEnd - preview.sampleEnd) < 0.01f,
+			"the commit must not change the drawn window");
+
+		// The live drawing after the commit must agree too.
+		const auto liveFinal = view->waveformPlan();
+		QVERIFY2(std::abs(liveFinal.width - preview.width * livePxPerTick) < 1.0f,
+			"the live drawing must match the committed geometry");
+		QVERIFY2(std::abs(liveFinal.x + view->m_paintPixmapXPosition
+				- static_cast<double>(clip->startTimeOffset()) * livePxPerTick) < 1.0f,
+			"the live drawing must keep the scaled margin");
+
+		view->close();
+		delete view;
+	}
+
+	/**
+	 * @brief Regression (rapid drag changes): repeated mouse movements and
+	 * direction changes inside one drag must each be reflected by the preview,
+	 * and the result that finally lands must match the *last* movement -- an
+	 * older preview or an older result must never win.
+	 */
+	void stretchPreviewFollowsRapidDragChanges()
+	{
+		auto buffer = makeTwoToneBuffer(framesOf(8.0), engineRate());
+		auto* view = createClipWithView(buffer);
+		SampleClip* clip = dynamic_cast<SampleClip*>(view->model());
+		QVERIFY2(clip != nullptr, "view model must be a SampleClip");
+		const auto natural = clip->sampleLength();
+		clip->changeLength(natural);
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+
+		auto* editor = getGUI()->songEditor()->m_editor;
+		QVERIFY2(editor != nullptr, "SongEditor must exist in the test GUI");
+		editor->setEditMode(SongEditor::EditMode::Stretch);
+
+		clip->beginStretchRequestBatch();
+
+		// Move right (2x), back left past the start (0.5x), then far right
+		// again (3x): three movements, one drag.
+		clip->stretchToLength(TimePos(natural * 2));
+		const auto preview2x = SampleClipView::waveformGeometry(*clip, clip->sample(),
+			PxPerTick, true, NoScroll);
+		QVERIFY2(std::abs(preview2x.width - 2.0 * static_cast<double>(natural)) < 1.0f,
+			"the preview must track the 2x movement");
+
+		clip->stretchToLength(TimePos(natural / 2));
+		const auto previewHalf = SampleClipView::waveformGeometry(*clip, clip->sample(),
+			PxPerTick, true, NoScroll);
+		QVERIFY2(std::abs(previewHalf.width - 0.5 * static_cast<double>(natural)) < 1.0f,
+			"the preview must track the rapid direction change to 0.5x");
+		QVERIFY2(previewHalf.width < preview2x.width,
+			"the direction change must shrink the preview");
+
+		clip->stretchToLength(TimePos(natural * 3));
+		const auto preview3x = SampleClipView::waveformGeometry(*clip, clip->sample(),
+			PxPerTick, true, NoScroll);
+		QVERIFY2(std::abs(preview3x.width - 3.0 * static_cast<double>(natural)) < 1.0f,
+			"the preview must track the final 3x movement");
+		QVERIFY2(clip->stretchPreviewPending(), "still pending after the last movement");
+
+		// Release: exactly one request for the newest parameters is issued.
+		clip->endStretchRequestBatch();
+		waitForStretched();
+		const auto stretched = clip->stretchedSample();
+		QVERIFY2(stretched != nullptr, "the newest stretch must have committed");
+		const auto finalPlan = SampleClipView::waveformGeometry(*clip, *stretched,
+			PxPerTick, true, NoScroll);
+		QVERIFY2(std::abs(finalPlan.width - preview3x.width) < 1.0f,
+			qPrintable(QStringLiteral("the final geometry must match the last preview, "
+				"not an older movement: %1 vs %2")
+				.arg(finalPlan.width).arg(preview3x.width)));
+		QVERIFY2(std::abs(finalPlan.width - 3.0 * static_cast<double>(natural)) < 1.0f,
+			"the committed stretch must realize the last movement (3x)");
+
+		view->close();
+		delete view;
+	}
 };
 
 

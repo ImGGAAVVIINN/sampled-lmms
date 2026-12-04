@@ -273,7 +273,25 @@ public:
 		float sampleEnd = 1.0f;
 	};
 
-	auto waveformMapping(const Sample& sampleToDraw) const -> WaveformMapping;
+	//! @brief How @c waveformMapping converts output frames to source frames
+	//! when it is handed the original source instead of the stretched buffer.
+	enum class SourceMapping
+	{
+		//! Match @c computePlaybackPlan for the buffer being drawn: in Stretch
+		//! mode without a valid stretched buffer this is the degraded natural
+		//! speed, in every other case the stretch ratio's speed.
+		Playback,
+		//! Map the source at the stretch ratio's speed regardless of the
+		//! degraded playback fallback. This is the transformation the finished
+		//! stretched buffer realizes (its frame index is the output-frame
+		//! coordinate, i.e. the source at ratio speed), so it is the mapping a
+		//! preview must use while that buffer is still being computed -- see
+		//! @c stretchPreviewPending.
+		Preview,
+	};
+
+	auto waveformMapping(const Sample& sampleToDraw,
+		SourceMapping sourceMapping = SourceMapping::Playback) const -> WaveformMapping;
 
 	/**
 	 * @brief Build the playback plan for this clip starting at
@@ -345,6 +363,26 @@ public:
 	/// left open.
 	auto isBatchingStretchRequests() const -> bool { return m_batchStretchRequests; }
 
+	/// @brief True when the clip is in Stretch mode, a pitch-preserving
+	/// stretch is called for, and the stretched buffer for the *current*
+	/// parameters has not landed yet because a request is owed (a drag batch
+	/// is open) or is being computed off-thread.
+	///
+	/// This is the preview contract's pending state: while it holds, the
+	/// waveform must show the audio the way the *finished* stretch will
+	/// present it -- the source mapped at the stretch ratio's speed -- rather
+	/// than the way the degraded playback fallback plays it (natural speed).
+	/// The two differ in length, so drawing the degraded state during a drag
+	/// makes the preview revert to the original audio's length and then jump
+	/// when the real buffer commits. The mapping is geometrically identical
+	/// to the final stretched-buffer drawing, so the preview tracks every
+	/// mouse-move and the commit changes only peak detail, never geometry.
+	auto stretchPreviewPending() const -> bool
+	{
+		return m_pitchMode == PitchMode::Stretch && isStretched()
+			&& !m_sample.reversed() && m_stretchAwaitingResult;
+	}
+
 	auto stretchedSample() const -> std::shared_ptr<Sample>;
 	auto hasStretchedSample() const -> bool;
 
@@ -408,6 +446,12 @@ private:
 	// a computation (see beginStretchRequestBatch).
 	bool m_batchStretchRequests = false;
 	bool m_stretchRequestOwed = false;
+	// True from the moment a stretch request is issued (or deferred inside an
+	// open drag batch) until the newest request's result is delivered -- or
+	// until the request is invalidated by a generation bump. Drives
+	// stretchPreviewPending(), the waveform's preview contract; playback is
+	// deliberately not keyed on it (see computePlaybackPlan).
+	bool m_stretchAwaitingResult = false;
 	mutable QMutex m_stretchMutex;
 	std::shared_ptr<Sample> m_stretchedSample;
 	uint64_t m_stretchCacheKey = 0;

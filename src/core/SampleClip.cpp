@@ -327,7 +327,8 @@ uint64_t SampleClip::currentStretchKey() const
 		Engine::audioEngine()->outputSampleRate(),
 		m_stretchRatio);
 }
-auto SampleClip::waveformMapping(const Sample& sampleToDraw) const -> WaveformMapping
+auto SampleClip::waveformMapping(const Sample& sampleToDraw,
+	SourceMapping sourceMapping) const -> WaveformMapping
 {
 	const auto size = static_cast<double>(sampleToDraw.sampleSize());
 	if (size <= 0.0) { return {}; }
@@ -369,14 +370,15 @@ auto SampleClip::waveformMapping(const Sample& sampleToDraw) const -> WaveformMa
 	const auto srcStart = static_cast<double>(sourceStartFrame());
 	const auto srcEnd = static_cast<double>(std::max(sourceStartFrame(), sourceEndFrame()));
 
-	const auto toSourceFrame = [this, isStretchedBuffer, srcStart, srcEnd](double outputFrame)
+	const auto toSourceFrame = [this, isStretchedBuffer, srcStart, srcEnd,
+		sourceMapping](double outputFrame)
 	{
 		if (isStretchedBuffer)
 		{
 			return outputFrame; // stretched buffer frame index = output frame
 		}
 		auto sourceFrame = 0.0;
-		if (m_pitchMode == PitchMode::Stretch)
+		if (m_pitchMode == PitchMode::Stretch && sourceMapping == SourceMapping::Playback)
 		{
 			// Degraded Stretch playback: natural speed. Divide the ratio
 			// out of outputFramesPerSourceFrame() exactly as
@@ -389,6 +391,10 @@ auto SampleClip::waveformMapping(const Sample& sampleToDraw) const -> WaveformMa
 		}
 		else
 		{
+			// Ratio speed: the same conversion playback uses in Resample
+			// mode, and the transformation the finished stretched buffer
+			// realizes (SourceMapping::Preview). The clamp below keeps the
+			// drawn window inside the retained source range either way.
 			sourceFrame = sourceFrameAtOutputFrame(outputFrame);
 		}
 		return std::clamp(sourceFrame, srcStart, srcEnd);
@@ -466,6 +472,7 @@ void SampleClip::refreshStretchBuffer()
 		// Invalidate any in-flight request too, so a result that is already
 		// being computed cannot land after this point and be committed.
 		++m_stretchGeneration;
+		m_stretchAwaitingResult = false;
 		StretchDebug::instance().logEarlyReturn(clipId, "refreshStretchBuffer",
 			"pitchMode != Stretch || !isStretched() || reversed");
 		clearStretched();
@@ -475,6 +482,7 @@ void SampleClip::refreshStretchBuffer()
 	if (!buffer || buffer->empty())
 	{
 		++m_stretchGeneration;
+		m_stretchAwaitingResult = false;
 		StretchDebug::instance().logEarlyReturn(clipId, "refreshStretchBuffer",
 			"no buffer or empty buffer");
 		clearStretched();
@@ -488,6 +496,10 @@ void SampleClip::refreshStretchBuffer()
 		const auto locker = QMutexLocker{&m_stretchMutex};
 		if (key == m_stretchCacheKey && m_stretchedSample)
 		{
+			// The current parameters are already satisfied by the cache -- a
+			// drag that ended back where it started, say -- so nothing is
+			// awaited anymore and the preview pending state ends here.
+			m_stretchAwaitingResult = false;
 			StretchDebug::instance().logEarlyReturn(clipId, "refreshStretchBuffer",
 				"cache hit - key matches and stretched sample exists");
 			return; // cached result still matches the current parameters
@@ -512,6 +524,10 @@ void SampleClip::refreshStretchBuffer()
 	if (m_batchStretchRequests)
 	{
 		m_stretchRequestOwed = true;
+		// The drag's final parameters are owed one request. The preview must
+		// already present the audio the way that request's result will, so
+		// the pending state starts here, not at the mouse release.
+		m_stretchAwaitingResult = true;
 		StretchDebug::instance().logEarlyReturn(clipId, "refreshStretchBuffer",
 			"drag batch open - request deferred to mouse release");
 		return;
@@ -526,6 +542,11 @@ void SampleClip::refreshStretchBuffer()
 		buffer->sampleRate(),
 		engineRate,
 		m_stretchRatio);
+	// The manager delivers exactly one result for this request (success or
+	// null) as long as the receiver lives, so this flag is cleared again in
+	// applyStretchResult. Until then the waveform previews the finished
+	// stretch's geometry (see stretchPreviewPending).
+	m_stretchAwaitingResult = true;
 	SampleStretchManager::instance().request(
 		m_stretchResult,
 		m_stretchGeneration,
@@ -578,6 +599,10 @@ void SampleClip::applyStretchResult(uint64_t generation, uint64_t key,
 			"generation mismatch (expected " + std::to_string(m_stretchGeneration) + ")");
 		return;
 	}
+	// This is the newest request's result: the manager delivers exactly one
+	// per request, so whatever it carries (a buffer, or null for a failed
+	// stretch), nothing is in flight for the current parameters anymore.
+	m_stretchAwaitingResult = false;
 	// The clip's parameters may also have moved on in ways the generation
 	// counter alone does not cover (a trim during the computation changes the
 	// key without a new request having been made yet).
@@ -867,6 +892,14 @@ void SampleClip::trimToLength(const TimePos& newLength)
 	const auto bufferSize = static_cast<int>(m_sample.sampleSize());
 	m_sourceEndFrame = std::clamp(static_cast<int>(std::lround(retained)),
 		sourceStartFrame(), bufferSize);
+	// The trim changed the source range, so any stretch result still owed or
+	// in flight no longer matches the current parameters (its cache key cannot
+	// match) and nothing is owed for them: end the preview pending state now,
+	// exactly as refreshStretchBuffer's invalidation paths do. The drawing
+	// falls back to the playback-faithful degraded state immediately instead
+	// of lingering on the preview until the stale result arrives and is
+	// discarded. The trim itself never schedules processing (see below).
+	m_stretchAwaitingResult = false;
 
 	setAutoResize(false);
 	// The retained source range is part of what the waveform draws, so the view
@@ -900,6 +933,10 @@ void SampleClip::trimFromStart(const TimePos& newPos)
 	Clip::changeLength(newLength);
 	setStartTimeOffset(startTimeOffset() - delta);
 	setAutoResize(false);
+	// See trimToLength: the changed source range (and start-time offset)
+	// invalidates any owed or in-flight stretch result, so the preview
+	// pending state ends here rather than when the stale result is discarded.
+	m_stretchAwaitingResult = false;
 	// The retained source range and the start-time offset are part of what the
 	// waveform draws, so the view has to redraw -- exactly as trimToLength
 	// already does. Without this the view keeps a stale frozen mapping on

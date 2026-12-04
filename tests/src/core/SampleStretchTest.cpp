@@ -985,6 +985,286 @@ private slots:
 #endif
 	}
 
+	// ------------------------------------------------------------------
+	// Regression tests: drag preview pending state
+	// ------------------------------------------------------------------
+
+	void stretchPreviewPendingTracksDragAndCommit()
+	{
+		// The preview contract's pending state: true from the first mouse-move
+		// of a drag (the batch defers the request but the parameters already
+		// call for a new stretch) until the newest result is delivered -- and
+		// false again once the buffer commits, so the preview and the final
+		// drawing agree.
+		auto setup = createClip(makeSineBuffer(44100));
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+
+		// Nothing stretched, nothing owed: not pending.
+		QVERIFY(!clip->stretchPreviewPending());
+
+		// Simulate the drag: press opens the batch, a move changes the length.
+		clip->beginStretchRequestBatch();
+		clip->stretchToLength(lengthForRatio(clip, 2.0));
+		QVERIFY2(clip->isBatchingStretchRequests(), "drag batch must be open");
+		QVERIFY2(clip->stretchPreviewPending(),
+			"a drag with an owed request must be pending from the first move");
+
+		// The move must not have started a computation (the batch defers it).
+		QVERIFY(!clip->hasStretchedSample());
+
+		// Release: the one owed request is issued and the pending state holds
+		// while it is computed.
+		clip->endStretchRequestBatch();
+		QVERIFY(!clip->isBatchingStretchRequests());
+		QVERIFY2(clip->stretchPreviewPending(),
+			"an in-flight request must keep the preview pending");
+
+		// The result lands: pending ends and the buffer is valid.
+		waitForStretched();
+#ifdef LMMS_HAVE_SOUNDTOUCH
+		QVERIFY2(clip->hasStretchedSample(), "the stretch must have committed");
+		QVERIFY2(!clip->stretchPreviewPending(),
+			"the committed buffer must end the pending state");
+#else
+		QVERIFY(!clip->hasStretchedSample());
+		QVERIFY2(!clip->stretchPreviewPending(),
+			"a failed stretch (no SoundTouch) must end the pending state");
+#endif
+	}
+
+	void stretchPreviewPendingClearsOnDragBackToCachedState()
+	{
+		// A drag that ends back on parameters whose stretched buffer is
+		// already cached must not stay pending: the cache hit in
+		// refreshStretchBuffer satisfies the request without any computation.
+		auto setup = createClip(makeSineBuffer(44100));
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+		clip->stretchToLength(lengthForRatio(clip, 2.0));
+		waitForStretched();
+#ifdef LMMS_HAVE_SOUNDTOUCH
+		QVERIFY(clip->hasStretchedSample());
+#endif
+
+		// Drag away and back to the same length within one batch.
+		clip->beginStretchRequestBatch();
+		clip->stretchToLength(lengthForRatio(clip, 3.0));
+		QVERIFY(clip->stretchPreviewPending());
+		clip->stretchToLength(lengthForRatio(clip, 2.0));
+		clip->endStretchRequestBatch();
+
+		// The parameters match the cache again, so nothing is awaited.
+		QVERIFY2(!clip->stretchPreviewPending(),
+			"returning to cached parameters must end the pending state");
+		waitForStretched();
+	}
+
+	void stretchPreviewPendingClearsWhenStretchStopsApplying()
+	{
+		// Any edit that makes stretching not apply (pitch mode away from
+		// Stretch, ratio back to 1) must end the pending state immediately,
+		// even while a computation is in flight.
+		auto setup = createClip(makeSineBuffer(44100));
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+		clip->stretchToLength(lengthForRatio(clip, 2.0));
+		// In flight now.
+		QVERIFY(clip->stretchPreviewPending());
+
+		clip->setPitchMode(SampleClip::PitchMode::Resample);
+		QVERIFY2(!clip->stretchPreviewPending(),
+			"leaving Stretch mode must end the pending state immediately");
+
+		waitForStretched();
+		// The in-flight result must not resurrect the pending state or the
+		// buffer: the generation was bumped by the mode switch.
+		QVERIFY(!clip->stretchPreviewPending());
+		QVERIFY(!clip->hasStretchedSample());
+	}
+
+	void stretchPreviewPendingClearsOnTrimDuringProcessing()
+	{
+		// A trim while a stretch is being computed changes the source range,
+		// so the in-flight result no longer matches the current parameters:
+		// the pending state must end immediately (the drawing falls back to
+		// the playback-faithful degraded state) instead of lingering until
+		// the stale result arrives and is discarded.
+		auto setup = createClip(makeSineBuffer(8 * 44100));
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+		clip->stretchToLength(lengthForRatio(clip, 2.0));
+		QVERIFY(clip->stretchPreviewPending());
+
+		// Trim the right edge while the computation is in flight.
+		clip->trimToLength(clip->length() / 2);
+		QVERIFY2(!clip->stretchPreviewPending(),
+			"a trim during processing must end the pending state immediately");
+
+		waitForStretched();
+		// The stale result must not commit (its key cannot match the trimmed
+		// range) and must not resurrect the pending state.
+		QVERIFY(!clip->stretchPreviewPending());
+		QVERIFY(!clip->hasStretchedSample());
+	}
+
+	void waveformMappingPreviewMatchesFinalStretchedGeometry()
+	{
+		// The core preview invariant: while a stretch result is pending, the
+		// source drawn with the Preview mapping must occupy exactly the
+		// geometry the finished stretched buffer will occupy -- same drawn
+		// window in output frames, same width. This is what makes the drag
+		// preview track the mouse and the commit change only peak detail.
+		auto setup = createClip(makeSineBuffer(44100));
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+		clip->beginStretchRequestBatch();
+		clip->stretchToLength(lengthForRatio(clip, 2.0));
+		clip->endStretchRequestBatch();
+		QVERIFY(clip->stretchPreviewPending());
+
+		const auto& source = clip->sample();
+		// Preview mapping of the source: the transformation the finished
+		// stretch will realize.
+		const auto preview = clip->waveformMapping(source,
+			SampleClip::SourceMapping::Preview);
+		// The full source range is audible across the doubled clip, so the
+		// preview must span the whole source.
+		QVERIFY2(std::abs(preview.sampleStart - 0.0f) < 0.01f,
+			qPrintable(QStringLiteral("preview window start %1").arg(preview.sampleStart)));
+		QVERIFY2(std::abs(preview.sampleEnd - 1.0f) < 0.01f,
+			qPrintable(QStringLiteral("preview window end %1").arg(preview.sampleEnd)));
+		// The preview's window in source frames.
+		const auto previewFrames
+			= (preview.sampleEnd - preview.sampleStart) * source.sampleSize();
+
+		// The degraded (playback-faithful) mapping draws the same source
+		// window, but at the natural speed its extent in output frames is only
+		// the *original* audio's length -- exactly the "preview reverts to the
+		// original length" bug. The preview mapping must occupy the full
+		// dragged duration instead.
+		const auto degraded = clip->waveformMapping(source);
+		const auto naturalScale
+			= clip->outputFramesPerSourceFrame() / clip->stretchRatio();
+		const auto degradedExtent
+			= (degraded.sampleEnd - degraded.sampleStart) * source.sampleSize()
+			* naturalScale;
+		const auto previewExtent = previewFrames * clip->outputFramesPerSourceFrame();
+		QVERIFY2(previewExtent > degradedExtent * 1.5,
+			qPrintable(QStringLiteral("preview extent %1 must exceed the degraded %2")
+				.arg(previewExtent).arg(degradedExtent)));
+
+		// After the commit, the stretched buffer's mapping must agree with
+		// the preview: same window (0..1 of its own size) and, converted to
+		// output frames, the same extent.
+		waitForStretched();
+#ifdef LMMS_HAVE_SOUNDTOUCH
+		QVERIFY(clip->hasStretchedSample());
+		const auto& stretched = *clip->stretchedSample();
+		const auto finalMapping = clip->waveformMapping(stretched);
+		QVERIFY(std::abs(finalMapping.sampleStart - preview.sampleStart) < 0.01f);
+		QVERIFY(std::abs(finalMapping.sampleEnd - preview.sampleEnd) < 0.01f);
+		// Same output-frame extent: the preview's window in source frames
+		// times the ratio-speed scale equals the stretched buffer's size.
+		QVERIFY2(std::abs(previewFrames * clip->outputFramesPerSourceFrame()
+				- static_cast<double>(stretched.sampleSize()))
+				< 0.05 * stretched.sampleSize(),
+			qPrintable(QStringLiteral("preview extent %1 output frames vs buffer %2")
+				.arg(previewFrames * clip->outputFramesPerSourceFrame())
+				.arg(stretched.sampleSize())));
+#endif
+	}
+
+	void waveformMappingPreviewKeepsMarginsAndTrims()
+	{
+		// The preview mapping must respect the retained source range and the
+		// start-time offset exactly as the final stretched drawing does: a
+		// left trim's skipped audio stays out of the drawn window, and a
+		// leading empty margin keeps the audio anchored away from the edge.
+		auto setup = createClip(makeSineBuffer(8 * 44100));
+		auto* clip = setup.clip;
+		// Room to extend the left edge outward without negative positions.
+		clip->movePosition(clip->sampleLength() * 4);
+
+		// Trim away the second half, then drag-stretch the retained 4 s.
+		clip->trimToLength(TimePos(clip->sampleLength() / 2));
+		const auto retainedEnd = clip->sourceEndFrame();
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+		clip->beginStretchRequestBatch();
+		clip->stretchToLength(clip->sampleLength()); // 4 s of audio -> 8 s clip
+		clip->endStretchRequestBatch();
+		QVERIFY(clip->stretchPreviewPending());
+
+		const auto& source = clip->sample();
+		const auto preview = clip->waveformMapping(source,
+			SampleClip::SourceMapping::Preview);
+		// The discarded half must not be drawn: the window ends at the
+		// retained range's end (half the source).
+		QVERIFY2(std::abs(preview.sampleEnd - 0.5f) < 0.01f,
+			qPrintable(QStringLiteral("preview must stop at the retained range, end=%1")
+				.arg(preview.sampleEnd)));
+		QVERIFY(std::abs(preview.sampleStart) < 0.01f);
+
+		// A leading empty margin: extend the left edge outward before the
+		// drag so the audio starts offset ticks into the clip. The preview's
+		// drawn window is unchanged (the offset lives in the geometry, not
+		// the mapping), and the geometry anchors it at max(offset, 0).
+		waitForStretched();
+		clip->beginStretchRequestBatch();
+		clip->trimFromStart(clip->startPosition() - TimePos(clip->sampleLength() / 4));
+		clip->stretchToLength(clip->length() + clip->sampleLength() / 2);
+		clip->endStretchRequestBatch();
+		QVERIFY(clip->stretchPreviewPending());
+		QVERIFY2(clip->startTimeOffset() > 0, "the extension must create a leading margin");
+		const auto preview2 = clip->waveformMapping(source,
+			SampleClip::SourceMapping::Preview);
+		QVERIFY2(std::abs(preview2.sampleStart - preview.sampleStart) < 0.01f,
+			"the margin must not change the drawn window's start");
+		QVERIFY2(std::abs(preview2.sampleEnd - preview.sampleEnd) < 0.01f,
+			"the margin must not change the drawn window's end");
+		QCOMPARE(clip->sourceEndFrame(), retainedEnd);
+		waitForStretched();
+	}
+
+	void waveformMappingPreviewStaleResultCannotReplaceNewerPreview()
+	{
+		// Two drags in a row: the first release's computation is still in
+		// flight when the second drag starts. The second drag's preview must
+		// track the second drag's parameters, and the first result -- arriving
+		// late -- must neither commit nor keep the pending state alive.
+		auto setup = createClip(makeSineBuffer(44100));
+		auto* clip = setup.clip;
+		clip->setPitchMode(SampleClip::PitchMode::Stretch);
+
+		// First drag: stretch to 2x, release, request in flight.
+		clip->beginStretchRequestBatch();
+		clip->stretchToLength(lengthForRatio(clip, 2.0));
+		clip->endStretchRequestBatch();
+		QVERIFY(clip->stretchPreviewPending());
+
+		// Second drag starts before the first result lands.
+		clip->beginStretchRequestBatch();
+		clip->stretchToLength(lengthForRatio(clip, 3.0));
+		QVERIFY(clip->stretchPreviewPending());
+
+		// Let everything compute and deliver.
+		clip->endStretchRequestBatch();
+		waitForStretched();
+#ifdef LMMS_HAVE_SOUNDTOUCH
+		QVERIFY2(clip->hasStretchedSample(), "the newest stretch must have committed");
+		// The committed buffer must match the *newest* parameters (3x), not
+		// the stale first request (2x): its size is the 3x extent.
+		const auto& stretched = *clip->stretchedSample();
+		const auto expected = clip->sourceRangeTicks() * 3.0
+			* clip->outputFramesPerTick();
+		QVERIFY2(std::abs(static_cast<double>(stretched.sampleSize()) - expected)
+				< 0.05 * expected,
+			qPrintable(QStringLiteral("stale 2x result must not replace the 3x one: %1 vs %2")
+				.arg(stretched.sampleSize()).arg(expected)));
+#endif
+		QVERIFY(!clip->stretchPreviewPending());
+	}
+
 	void waveformMappingStretchedBufferSpansFullBuffer()
 	{
 		// When the stretched buffer is ready, the waveform mapping must

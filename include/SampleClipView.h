@@ -124,7 +124,13 @@ public:
 	//!   1 / outputFramesPerTick();
 	//! - Resample consumes the source at the ratio's speed:
 	//!   outputFramesPerSourceFrame() / outputFramesPerTick();
-	//! - degraded Stretch (no valid stretched buffer yet) plays the source at
+	//! - Stretch with a result still owed or in flight (the preview case,
+	//!   @c stretchPreviewPending) draws the source at the ratio's speed --
+	//!   the transformation the finished stretched buffer realizes -- so the
+	//!   drag preview matches the final drawing instead of reverting to the
+	//!   original audio's length;
+	//! - degraded Stretch with nothing pending (no SoundTouch, a failed
+	//!   stretch, or a trim that invalidated the buffer) plays the source at
 	//!   its natural speed: naturalScale / outputFramesPerTick(), with
 	//!   naturalScale = outputFramesPerSourceFrame() / stretchRatio().
 	//! Every playback-faithful waveform width derives from the audible window

@@ -364,6 +364,17 @@ double SampleClipView::playbackTicksPerDrawnFrame(const SampleClip& clip,
 	{
 		return clip.outputFramesPerSourceFrame() / clip.outputFramesPerTick();
 	}
+	// Stretch mode drawing the source while a stretch result is still owed
+	// or in flight: the preview must show the audio the way the finished
+	// stretch will present it, i.e. at the ratio's speed -- the same scale
+	// the stretched buffer will be drawn at once it commits (its frame index
+	// is the output-frame coordinate). Falling through to the degraded
+	// natural speed here is what made the drag preview revert to the
+	// original audio's length and jump when the real buffer landed.
+	if (clip.stretchPreviewPending())
+	{
+		return clip.outputFramesPerSourceFrame() / clip.outputFramesPerTick();
+	}
 	// Degraded Stretch (or any other mode reading the source): playback
 	// plays the source at its natural speed, not the ratio's.
 	const auto ratio = clip.stretchRatio();
@@ -442,7 +453,24 @@ SampleClipView::WaveformPlan SampleClipView::waveformGeometry(const SampleClip& 
 	// the buffer's end, so output frames past the audible window play silence
 	// no matter how long the clip is: the clip's length is not permission to
 	// manufacture waveform content.
-	const auto mapping = clip.waveformMapping(buffer);
+	//
+	// While a stretch result is still owed or in flight (a drag between press
+	// and release, or the one computation after it), the source is drawn with
+	// the Preview mapping -- the source at the stretch ratio's speed -- which
+	// is geometrically identical to the drawing the finished stretched buffer
+	// will produce: its frame index is the output-frame coordinate, so its
+	// drawn window is the same [startOutput, endOutput] range expressed as a
+	// fraction of the same expected size. The preview therefore tracks every
+	// mouse-move and the commit changes only peak detail, never geometry.
+	// Without this the mapping would fall back to the degraded natural-speed
+	// drawing and the preview would revert to the original audio's length
+	// until the buffer landed, then jump.
+	const auto stretched = clip.stretchedSample();
+	const auto previewPending = clip.stretchPreviewPending()
+		&& (!stretched || &buffer != stretched.get());
+	const auto mapping = clip.waveformMapping(buffer,
+		previewPending ? SampleClip::SourceMapping::Preview
+					 : SampleClip::SourceMapping::Playback);
 	plan.sampleStart = mapping.sampleStart;
 	plan.sampleEnd = mapping.sampleEnd;
 
