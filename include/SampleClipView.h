@@ -245,9 +245,31 @@ private:
 	WaveformPlan frozenPlan();
 
 	//! The derived plan: re-derives the waveform from the clip's live state
-	//! (spans-clip when the toolbar is ON, source space otherwise). This is
-	//! the pre-existing waveformGeometry path.
+	//! (spans-clip whenever the drawing must be playback-faithful, source
+	//! space only for degraded Stretch). This is the pre-existing
+	//! waveformGeometry path.
 	WaveformPlan derivePlan();
+
+	//! @brief Whether the drawing of @a drawn must be playback-faithful
+	//! (spans-clip) rather than source-space, shared by every code path that
+	//! derives or records a waveform transformation.
+	//!
+	//! The drawing is playback-faithful when the buffer it depicts is not
+	//! consumed at its natural speed:
+	//! - the toolbar Stretch edit mode is ON: the waveform spans the clip at
+	//!   the speed playback consumes the buffer;
+	//! - the drawn buffer is not the clip's own source (a stretched buffer):
+	//!   it plays one output frame per output frame, so a source-space
+	//!   drawing would depict it at the wrong scale;
+	//! - the clip is in Resample pitch mode: playback consumes the source at
+	//!   the stretch ratio's speed, so a natural-scale drawing would depict
+	//!   the pre-stretch audio -- exactly the revert seen when a stretched
+	//!   clip is cut and the new right half's view derives its first mapping.
+	//! Only degraded Stretch (the source drawn at its natural speed because
+	//! no stretched buffer exists or applies) keeps the source-space branch.
+	//! At ratio 1 the two branches agree numerically, so ordinary toolbar-off
+	//! editing of unstretched clips is unaffected.
+	bool spansClipDrawing(bool toolbarStretch, const Sample& drawn) const;
 
 	//! Toolbar OFF only: move the frozen source window to the clip's current
 	//! retained source range, at the frozen natural scale. Called for

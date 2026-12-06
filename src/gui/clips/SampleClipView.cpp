@@ -555,6 +555,23 @@ SampleClipView::WaveformPlan SampleClipView::frozenPlan()
 
 
 
+bool SampleClipView::spansClipDrawing(bool toolbarStretch, const Sample& drawn) const
+{
+	if (toolbarStretch) { return true; }
+	// A buffer that is not the clip's own source (a stretched buffer) plays
+	// one output frame per output frame; a source-space drawing would depict
+	// it at the wrong scale.
+	if (&drawn != &m_clip->m_sample) { return true; }
+	// Resample consumes the source at the stretch ratio's speed, so a
+	// natural-scale drawing would depict the pre-stretch audio. This is the
+	// decision playback makes (see playbackTicksPerDrawnFrame and
+	// computePlaybackPlan), so the drawing can never disagree with what is
+	// audible.
+	return m_clip->pitchMode() == SampleClip::PitchMode::Resample;
+}
+
+
+
 SampleClipView::WaveformPlan SampleClipView::derivePlan()
 {
 	const auto& original = m_clip->m_sample;
@@ -585,8 +602,16 @@ SampleClipView::WaveformPlan SampleClipView::derivePlan()
 	const auto pitchModeIsResample = m_clip->pitchMode() == SampleClip::PitchMode::Resample;
 	const auto clipIsStretched = m_clip->isStretched();
 
-	// Display state: waveform spans clip ONLY when toolbar Stretch is ON
-	const auto spansClip = toolbarStretch;
+	// Display state: the drawing is playback-faithful (spans-clip) whenever
+	// the buffer it depicts is not consumed at its natural speed -- toolbar
+	// Stretch ON, a stretched buffer, or Resample reading the source at the
+	// ratio's speed. Only degraded Stretch (the source at its natural speed)
+	// keeps the source-space branch. Deriving the initial mapping of a
+	// Resample clip from source-space geometry is what made the right half
+	// of a cut, previously stretched clip revert to its pre-stretch
+	// appearance: the clip plays at the ratio's speed while its new view
+	// drew the source at the natural scale.
+	const auto spansClip = spansClipDrawing(toolbarStretch, *waveformBuffer());
 
 	// Enhanced diagnostic logging with all three states
 	StretchDebug::instance().logWaveformPlan(
@@ -738,7 +763,18 @@ void SampleClipView::captureDisplayMapping(bool preToggleStretch)
 	m_displayMapping.widthInTicks = pxPerTick > 0.0 ? current.width / pxPerTick : 0.0;
 	m_displayMapping.xInTicks = pxPerTick > 0.0 ? (current.x + m_paintPixmapXPosition) / pxPerTick : 0.0;
 	m_displayMapping.startTimeOffsetAtCapture = m_clip->startTimeOffset();
-	m_displayMapping.spansClipCapture = preToggleStretch;
+	// Record the transformation actually captured, not merely how the
+	// capture was requested: a non-pre-toggle capture goes through
+	// derivePlan(), whose spans-clip decision now also covers a drawn
+	// non-source buffer and Resample's ratio-speed consumption of the
+	// source. Recording the same decision here keeps the frozen mapping's
+	// kind in step with its scale, so a later toolbar-off edit reconciles it
+	// with the matching refresh (refreshSpansClipMapping vs.
+	// refreshSourceSpaceMapping) instead of re-deriving a ratio-speed
+	// drawing from source-space geometry -- which would re-introduce the
+	// pre-stretch appearance this capture just avoided.
+	m_displayMapping.spansClipCapture = spansClipDrawing(preToggleStretch,
+		*current.buffer);
 	m_displayMapping.pitchModeAtCapture = static_cast<int>(m_clip->pitchMode());
 
 	// A mapping is only valid when its source buffer actually holds audio.
