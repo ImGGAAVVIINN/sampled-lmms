@@ -136,11 +136,30 @@ void SampleThumbnail::visualize(VisualizeParameters parameters, QPainter& painte
 	painter.save();
 	painter.setRenderHint(QPainter::Antialiasing, true);
 
-	const auto thumbnailBeginForward = std::max<int>(renderRect.x() - sampleRect.x(), parameters.sampleStart * targetThumbnailWidth);
-	const auto thumbnailEndForward = std::max<int>(renderRect.x() + renderRect.width() - sampleRect.x(), parameters.sampleEnd * targetThumbnailWidth);
+	// Target space is the whole sample measured in the same pixels as
+	// `sampleRect`: one target index per clip pixel, starting at the first
+	// drawn sample. So the clip column under a screen column x is
+	// x - sampleRect.x(), and its target index is the window's start plus
+	// that column. The two terms live in the same space only when the render
+	// begins at the sampleRect's own left edge; combining them with max()
+	// instead of adding them discarded the offset, which made the waveform
+	// stay put on screen while the clip scrolled past it -- the waveform
+	// visibly slid (and, once the offset ate into the window, came to an
+	// early end) at zoom levels where a clip is wider than the view.
+	const auto renderBegin = renderRect.x() - sampleRect.x();
+	const auto windowBegin = static_cast<int>(parameters.sampleStart * targetThumbnailWidth);
+	const auto windowEnd = static_cast<int>(parameters.sampleEnd * targetThumbnailWidth);
+	const auto thumbnailBeginForward = std::clamp(windowBegin + renderBegin, windowBegin, windowEnd);
+	const auto thumbnailEndForward = std::min(windowEnd, windowBegin + renderBegin + renderRect.width());
 	const auto thumbnailBegin = parameters.reversed ? targetThumbnailWidth - thumbnailBeginForward - 1 : thumbnailBeginForward;
 	const auto thumbnailEnd = parameters.reversed ? targetThumbnailWidth - thumbnailEndForward : thumbnailEndForward;
 	const auto advanceThumbnailBy = parameters.reversed ? -1 : 1;
+
+	if (thumbnailBeginForward >= thumbnailEndForward)
+	{
+		painter.restore();
+		return;
+	}
 
 	const auto finerThumbnailWidth = useOriginalBuffer ? m_buffer->size() : finerThumbnail->width();
 	const auto finerThumbnailScaleFactor = static_cast<double>(finerThumbnailWidth) / targetThumbnailWidth;

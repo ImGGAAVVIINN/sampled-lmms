@@ -44,11 +44,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <vector>
 
 #include <QApplication>
 #include <QDialog>
+#include <QImage>
+#include <QPainter>
 #include <QTimer>
 #include <QTest>
 
@@ -63,6 +66,7 @@
 #include "SampleClip.h"
 #include "SampleClipView.h"
 #include "SampleStretch.h"
+#include "SampleThumbnail.h"
 #include "SampleTrack.h"
 #include "Song.h"
 #include "SongEditor.h"
@@ -1267,6 +1271,287 @@ private slots:
 		QVERIFY2(std::abs(finalPlan.width - 3.0 * static_cast<double>(natural)) < 1.0f,
 			"the committed stretch must realize the last movement (3x)");
 
+		view->close();
+		delete view;
+	}
+
+	/**
+	 * @brief Extreme zoom: scrolling a clip must move the waveform with it.
+	 *
+	 * At high zoom a sample clip is far wider than the track viewport, so a
+	 * scroll repaints only part of the clip. `SampleClipView::paintEvent()`
+	 * then draws into a pixmap whose left edge is not the waveform's left
+	 * edge: it hands `SampleThumbnail::visualize()` a `sampleRect` that
+	 * starts at a negative x while the `viewportRect` still starts at 0. The
+	 * audio shown at a given screen column must depend on the audio, never on
+	 * how far the clip happens to be scrolled, so the drawing produced at
+	 * offset D must be the drawing produced at offset 0 shifted by D.
+	 *
+	 * Asserted on pixels rather than on `waveformGeometry()`: the plan is
+	 * already exactly tick-stable at every zoom, so a defect that makes the
+	 * waveform move or resize on screen can only live in the rasterizer.
+	 */
+	void waveformColumnsSurvivePartialRepaints()
+	{
+		// A single spike in an otherwise silent source: the column the spike
+		// is drawn at identifies which part of the audio a column shows.
+		const size_t frames = 100000;
+		std::vector<SampleFrame> data(frames);
+		data[frames / 2 + frames / 20] = SampleFrame{0.9f, 0.9f};
+		auto buffer = std::make_shared<const SampleBuffer>(std::move(data), engineRate());
+		auto [track, clip] = createClip(buffer);
+		const SampleThumbnail thumbnail{clip->sample()};
+
+		// A drawn window over half the source, 4613 px wide: the width the
+		// left clip of the repro project reaches at 92 pixels per bar.
+		constexpr int windowWidth = 4613;
+		constexpr int height = 100;
+		constexpr float windowStart = 0.25f;
+		constexpr float windowEnd = 0.75f;
+
+		// How far the drawing reaches from the centre line, per column. A
+		// silent column has extent 0, so the spike is unmistakable.
+		const auto render = [&](int sampleRectX, int viewportWidth) {
+			QImage image{windowWidth, height, QImage::Format_ARGB32};
+			image.fill(Qt::transparent);
+			QPainter painter{&image};
+			thumbnail.visualize({
+				.sampleRect = QRect{sampleRectX, 0, windowWidth, height},
+				.viewportRect = QRect{0, 0, viewportWidth, height},
+				.amplification = 1.0f,
+				.sampleStart = windowStart,
+				.sampleEnd = windowEnd,
+				.reversed = false}, painter);
+			painter.end();
+
+			std::vector<int> extent(image.width(), 0);
+			for (int x = 0; x < image.width(); ++x)
+			{
+				for (int y = 0; y < image.height(); ++y)
+				{
+					if (qAlpha(image.pixel(x, y)) != 0)
+					{
+						extent[x] = std::max(extent[x], std::abs(y - image.height() / 2));
+					}
+				}
+			}
+			return extent;
+		};
+
+		const auto whole = render(0, windowWidth);
+		// The same waveform after the view scrolled 1800 px into it: the
+		// viewport still starts at 0, but column x now belongs to the clip's
+		// column x + 1800.
+		constexpr int scrolled = 1800;
+		const auto partial = render(-scrolled, windowWidth);
+
+		int mismatches = 0;
+		int firstMismatch = -1;
+		for (int x = scrolled; x < windowWidth; ++x)
+		{
+			if (partial[x - scrolled] != whole[x])
+			{
+				++mismatches;
+				if (firstMismatch < 0) { firstMismatch = x; }
+			}
+		}
+
+		// The spike must exist in both drawings, otherwise the comparison
+		// would prove nothing.
+		const auto spikeInWhole = std::max_element(whole.begin(), whole.end());
+		const auto spikeInPartial = std::max_element(partial.begin(), partial.end());
+		QVERIFY2(*spikeInWhole > 0, "the unscrolled drawing must show the spike");
+		QCOMPARE(std::distance(whole.begin(), spikeInWhole) - scrolled,
+			std::distance(partial.begin(), spikeInPartial));
+
+		QVERIFY2(mismatches == 0,
+			qPrintable(QStringLiteral("%1 of %2 columns changed when the clip was "
+				"scrolled %3 px (first at clip column %4): the waveform moved "
+				"relative to the clip")
+				.arg(mismatches).arg(windowWidth - scrolled).arg(scrolled)
+				.arg(firstMismatch)));
+	}
+
+	/**
+	 * @brief Extreme zoom: a frozen waveform must keep its screen position and
+	 * its apparent size at every zoom level and every scroll offset.
+	 *
+	 * This drives the reported state end to end: a real `SampleClipView` in the
+	 * song editor, a clip trimmed so the drawn window starts partway into the
+	 * source (what a cut produces), the toolbar Stretch toggle cycled so the
+	 * mapping is frozen, then the real zoom ladder --
+	 * `TrackContainerView::setPixelsPerBar()` feeding the same `pixelsPerBar()`
+	 * that `frozenPlan()` and `paintEvent()` read -- crossed with the scroll
+	 * offsets a ctrl+wheel zoom produces, because zooming holds the position
+	 * under the cursor still by scrolling the view.
+	 *
+	 * For each configuration the drawing comes from the view's own
+	 * `waveformPlan()` rasterized through `SampleThumbnail::visualize()` with
+	 * the viewport `paintEvent()` builds, so plan and rasterizer are tested
+	 * together rather than the plan alone.
+	 *
+	 * The invariant is the one the report asks for: a feature of the audio must
+	 * appear at the screen column the frozen tick mapping dictates --
+	 * `(xInTicks + fraction * widthInTicks) * pixelsPerTick` -- whatever the
+	 * zoom, and never shifted by the scroll offset. Position drift, apparent
+	 * resizing, and content appearing where the clip is silent are all caught
+	 * by that single check.
+	 */
+	void frozenWaveformHoldsPositionAcrossZoomAndScroll()
+	{
+		// Impulses at known fractions of the source, so "which audio is this
+		// column showing" has an exact answer, with silence everywhere else.
+		const size_t frames = 200000;
+		std::vector<SampleFrame> data(frames);
+		const std::vector<double> markerFractions{0.30, 0.45, 0.60, 0.75, 0.90};
+		for (const double fraction : markerFractions)
+		{
+			data[static_cast<size_t>(fraction * frames)] = SampleFrame{0.9f, 0.9f};
+		}
+		auto buffer = std::make_shared<const SampleBuffer>(std::move(data), engineRate());
+
+		auto* view = createClipWithView(buffer);
+		QVERIFY2(view != nullptr, "the clip view must be created");
+		SampleClip* clip = dynamic_cast<SampleClip*>(view->model());
+		QVERIFY2(clip != nullptr, "view model must be a SampleClip");
+		const auto natural = clip->sampleLength();
+		clip->changeLength(natural);
+
+		// Trim a quarter off the start so the drawn window is offset into the
+		// source, then cycle the toolbar to freeze that drawing -- the state the
+		// repro reaches after the cut with the Stretch button off.
+		clip->trimFromStart(TimePos(natural / 4));
+		auto* editor = getGUI()->songEditor()->m_editor;
+		QVERIFY2(editor != nullptr, "SongEditor must exist in the test GUI");
+		editor->setEditModeStretch();
+		editor->setEditModeDraw();
+
+		constexpr int ViewportWidth = 3800; // 2x a ~1900 px track view, as paintEvent builds it
+		constexpr int Height = 60;
+
+		const auto render = [&](const SampleClipView::WaveformPlan& plan) {
+			// The plan names the buffer to draw, which after a freeze is the
+			// buffer playback reads rather than necessarily the clip's source.
+			// Cache one thumbnail per buffer so the rasterizer is handed exactly
+			// what paintEvent hands it.
+			static std::map<const Sample*, std::shared_ptr<SampleThumbnail>> thumbnails;
+			auto it = thumbnails.find(plan.buffer);
+			if (it == thumbnails.end())
+			{
+				it = thumbnails.emplace(plan.buffer,
+					std::make_shared<SampleThumbnail>(*plan.buffer)).first;
+			}
+
+			QImage image{ViewportWidth, Height, QImage::Format_ARGB32};
+			image.fill(Qt::transparent);
+			QPainter painter{&image};
+			it->second->visualize({
+				.sampleRect = QRect{static_cast<int>(plan.x), 1, static_cast<int>(plan.width), Height - 1},
+				.viewportRect = QRect{0, 0, ViewportWidth, Height},
+				.amplification = 1.0f,
+				.sampleStart = plan.sampleStart,
+				.sampleEnd = plan.sampleEnd,
+				.reversed = false}, painter);
+			painter.end();
+
+			std::vector<int> extent(image.width(), 0);
+			for (int x = 0; x < image.width(); ++x)
+			{
+				for (int y = 0; y < image.height(); ++y)
+				{
+					if (qAlpha(image.pixel(x, y)) != 0)
+					{
+						extent[x] = std::max(extent[x], std::abs(y - image.height() / 2));
+					}
+				}
+			}
+			return extent;
+		};
+
+		// Read the frozen mapping out of a plan that is wide enough to resolve
+		// individual markers: at ppb=400 one drawn frame is over two pixels.
+		editor->setPixelsPerBar(400);
+		view->m_paintPixmapXPosition = 0;
+		const auto reference = view->waveformPlan();
+		QVERIFY2(reference.buffer != nullptr, "the plan must name a buffer to draw");
+		QVERIFY2(reference.sampleStart > 0.01f,
+			qPrintable(QStringLiteral("the trim must offset the drawn window, got %1")
+				.arg(reference.sampleStart)));
+		QVERIFY2(reference.sampleEnd - reference.sampleStart < 0.99f,
+			qPrintable(QStringLiteral("the drawn window must be a part of the buffer, got %1..%2")
+				.arg(reference.sampleStart).arg(reference.sampleEnd)));
+		const double pxPerTickRef = 400.0 / 192.0; // 4/4 time, DefaultTicksPerBar 48
+		const double widthInTicks = reference.width / pxPerTickRef;
+		const double xInTicks = (reference.x + view->m_paintPixmapXPosition) / pxPerTickRef;
+		QVERIFY2(widthInTicks > 0, "the frozen mapping must have width");
+
+		// The zoom ladder a user reaches by scrolling the slider past the point
+		// where a clip is wider than the view, crossed with the scroll offsets
+		// that make the painted area start inside the waveform.
+		int comparisons = 0;
+		for (const int ppb : {92, 128, 181, 256, 362, 400})
+		{
+			editor->setPixelsPerBar(ppb);
+			const double pxPerTick = ppb / 192.0;
+			const double drawnWidth = widthInTicks * pxPerTick;
+			for (const int offset : {0, 500, 1500, 3000})
+			{
+				view->m_paintPixmapXPosition = offset;
+				const auto plan = view->waveformPlan();
+
+				// The plan must be pure tick geometry: the same width at the same
+				// zoom, and shifted by exactly the scroll offset.
+				QVERIFY2(std::abs(plan.width - static_cast<float>(drawnWidth)) < 1.0f,
+					qPrintable(QStringLiteral("ppb=%1 offset=%2: the waveform width changed "
+						"from %3 to %4 -- it rescaled")
+						.arg(ppb).arg(offset).arg(drawnWidth).arg(plan.width)));
+				QVERIFY2(std::abs(plan.x - (xInTicks * pxPerTick - offset)) < 1.0,
+					qPrintable(QStringLiteral("ppb=%1 offset=%2: the waveform left edge is %3, "
+						"expected %4 -- it moved")
+						.arg(ppb).arg(offset).arg(plan.x).arg(xInTicks * pxPerTick - offset)));
+
+				const auto extent = render(plan);
+				const auto window = plan.sampleEnd - plan.sampleStart;
+				for (const double markerFraction : markerFractions)
+				{
+					// Where the frozen mapping says the audio at this fraction of
+					// the drawn buffer must appear, in pixmap columns. The pixmap
+					// is painted at m_paintPixmapXPosition, so a plan position of
+					// `x` is pixmap column `x + offset`.
+					const double normalised = (markerFraction - plan.sampleStart) / window;
+					if (normalised < 0.0 || normalised > 1.0) { continue; }
+					const double expected = (xInTicks + normalised * widthInTicks) * pxPerTick
+						- offset;
+					if (expected < 2 || expected > ViewportWidth - 3) { continue; }
+					++comparisons;
+
+					int nearest = -1;
+					for (int x = 0; x < ViewportWidth; ++x)
+					{
+						if (extent[x] <= 0) { continue; }
+						if (nearest < 0 || std::abs(x - expected) < std::abs(nearest - expected))
+						{
+							nearest = x;
+						}
+					}
+					QVERIFY2(nearest >= 0,
+						qPrintable(QStringLiteral("ppb=%1 offset=%2: the marker at buffer "
+							"fraction %3 drew nothing at all -- the waveform vanished")
+							.arg(ppb).arg(offset).arg(markerFraction)));
+					QVERIFY2(std::abs(nearest - expected) <= 2.0,
+						qPrintable(QStringLiteral("ppb=%1 offset=%2: the marker at buffer "
+							"fraction %3 is drawn at pixmap column %4, expected %5 (off by %6 px): "
+							"the waveform moved or changed size under zoom")
+							.arg(ppb).arg(offset).arg(markerFraction).arg(nearest)
+							.arg(expected, 0, 'f', 1).arg(std::abs(nearest - expected), 0, 'f', 1)));
+				}
+			}
+		}
+		QVERIFY2(comparisons >= 20,
+			qPrintable(QStringLiteral("the sweep must actually compare markers, compared %1")
+				.arg(comparisons)));
+
+		editor->setPixelsPerBar(9);
 		view->close();
 		delete view;
 	}
